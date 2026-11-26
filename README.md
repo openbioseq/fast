@@ -10,6 +10,7 @@
 - [`noodles`](https://github.com/zaeleus/noodles) (`noodles-fasta`)：FASTA 记录解析
 - [`rayon`](https://github.com/rayon-rs/rayon)：数据并行
 - [`clap`](https://github.com/clap-rs/clap)：命令行界面
+- [`flate2`](https://github.com/rust-lang/flate2-rs)：gzip 输出压缩
 - [`rapidgzip-core`](https://github.com/COMBINE-lab/rapidgzip-rust)：多线程 gzip/BGZF 流式解压
 - `memchr`：SIMD 字节扫描
 
@@ -26,6 +27,11 @@
   四行记录走快速路径，多行记录走精确解析
 - 两阶段流水线：解压/分块阶段使用多线程 gzip 解码，处理阶段同时在多个记录对齐块上
   并行；两个阶段重叠执行，结果按输入顺序消费
+- `merge` 在小文件很多时按输入顺序分组并行合并，再按组顺序拼接；组数根据线程数和
+  文件数动态确定，小文件组内每个文件只领取 `总线程数 / 并发组数` 的线程预算，避免
+  每个小文件都争抢整池线程；大文件仍走单文件流式路径，gzip 解压使用完整线程预算
+- `merge -o out.fa.gz` 会根据 `.gz`/`.gzip` 后缀自动输出 gzip；分组模式下各组写成
+  独立 gzip member，拼接后仍是合法 gzip 流
 - 分块流式读取：在途块数有上限，内存占用与文件大小基本无关（gzip 解压器和单条超长
   记录自身另有缓冲）
 - 普通文件的块使用多线程 `pread` 填充，避免 mmap 缺页抖动
@@ -98,6 +104,7 @@ fast fq2fa reads.fq.gz -o reads.fa
 # 按命令行顺序合并（拼接）多个文件；所有输入必须是同一种格式
 fast merge part1.fa.gz part2.fa.gz -o all.fa
 fast merge lane1.fq.gz lane2.fq.gz > all.fq
+fast merge run1.fq.gz run2.fq.gz -o all.fq.gz
 
 # 跨所有输入取前 N 条 record（FASTA/FASTQ 自动识别）
 fast head -n 1000 reads.fq.gz > first1k.fq
@@ -175,11 +182,20 @@ Usage: fast fq2fa [OPTIONS] [FILE]...
 ```text
 Usage: fast merge [OPTIONS] [FILE]...
 
-  -o, --out-file <FILE>   Output file (default: stdout; "-" for stdout)
+  -o, --out-file <FILE>   Output file (default: stdout; ".gz"/".gzip" enables gzip)
 ```
 
 按输入顺序拼接记录。所有输入必须同为 FASTA 或同为 FASTQ；空文件会被跳过。
-输入支持 gzip/BGZF 和 stdin，输出为未压缩文本（需要压缩时管道接 `gzip`）。
+输入支持 gzip/BGZF 和 stdin。输出文件名以 `.gz` 或 `.gzip` 结尾时自动 gzip，
+否则输出未压缩文本。
+
+当输入达到 16 个、不是 stdin、每个文件不超过 64 MiB 且线程数大于 1 时，`merge`
+会按输入顺序切组。单组最多 100 个文件，最多同时处理 10 组；组数由线程数和总文件数
+共同决定。小文件组内每个文件只使用 `总线程数 / 并发组数` 个解压/读取线程，把线程
+均摊到多个文件；如果存在大文件，则退回逐文件流式路径，让单个大文件的 gzip 解码使用
+完整线程池。每组先并行合并到临时文件，再按组顺序拼接，因此输出顺序与命令行参数完全
+一致。gzip 输出时每个临时组文件本身就是一个 gzip member，最终直接拼接，不需要二次
+压缩。临时文件优先放在输出文件所在目录，失败时回退到系统临时目录。
 
 ### `fast head` 选项
 
@@ -310,6 +326,23 @@ DEFLATE 块结构自适应选择 marker/window 并行或顺序解码。解压出
 `head` 的 FASTQ 记录边界按实际行结构精确扫描，支持多行序列/质量。`fa2fq`/`fq2fa`
 按记录边界切块并行转换，最后顺序写出以保持输入顺序；`fq2fa` 也会把多行 FASTQ
 序列拼接成单行 FASTA。
+
+### 大量小 gzip 文件合并
+
+1000 个约 2.5 MiB 的 gzip FASTA 文件（解压后约 3.3 GiB），20 线程，page cache 热数据：
+
+| 命令 | 时间 | 峰值 RSS |
+| --- | ---: | ---: |
+| 旧版 `fast merge ... -o /dev/null` | 15.68 s | ≈ 29 MB |
+| 新版 `fast merge ... -o /dev/null` | **3.80 s** | ≈ 280 MB |
+| 旧版 `fast merge ... \| gzip -6`（压缩输出） | 145.12 s | — |
+| 新版 `fast merge ... -o merged.fa.gz` | **12.69 s** | ≈ 268 MB |
+
+新版把 1000 个文件切成 10 组并发合并。组内按输入顺序处理，组间也按输入顺序拼接；
+每个小文件只领取约 2 个解压线程，10 个组共同使用 20 线程；大文件则独占完整线程池。
+每组输出先写临时文件，写线程在后续组仍在处理时按序号消费已完成的组文件并立即删除，
+因此解压/压缩和最终拼接彼此重叠。峰值 RSS 会随并发组数增加，临时磁盘空间只保留尚未
+轮到写出的组。gzip 输出时各组分别生成一个 member 并行压缩，最终只做字节拼接。
 
 ### 超大文件（冷缓存）
 

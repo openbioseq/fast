@@ -70,6 +70,9 @@ pub struct StreamConfig {
     /// Plain-file read concurrency per block.  `None` selects automatically;
     /// `Some(0)` forces sequential reads.
     pub read_threads: Option<usize>,
+    /// Per-file gzip decoder thread budget.  `None` uses all available threads;
+    /// grouped small-file merges use this to divide threads across files.
+    pub decoder_threads: Option<usize>,
     /// Print read throughput progress to stderr.
     pub verbose: bool,
 }
@@ -80,6 +83,7 @@ impl StreamConfig {
             block_size,
             max_block_size: block_size,
             read_threads,
+            decoder_threads: None,
             verbose,
         }
     }
@@ -88,6 +92,21 @@ impl StreamConfig {
     pub fn with_block_size(&self, block_size: usize) -> Self {
         Self {
             block_size,
+            ..self.clone()
+        }
+    }
+
+    /// Limit the resources used by one input so that several inputs can run
+    /// concurrently instead of each claiming the full thread pool.
+    pub fn with_thread_budget(&self, threads: usize) -> Self {
+        let threads = threads.max(1);
+        Self {
+            read_threads: Some(match self.read_threads {
+                Some(0) => 0,
+                Some(n) => n.min(threads),
+                None => threads,
+            }),
+            decoder_threads: Some(threads),
             ..self.clone()
         }
     }
@@ -144,7 +163,7 @@ struct InputSource {
 /// `None` means an empty file.
 fn open_input(path: &str, cfg: &StreamConfig) -> Result<Option<InputSource>> {
     if path == "-" {
-        return open_stdin();
+        return open_stdin(cfg);
     }
 
     let mut file = File::open(path).with_context(|| format!("failed to open {path}"))?;
@@ -165,7 +184,7 @@ fn open_input(path: &str, cfg: &StreamConfig) -> Result<Option<InputSource>> {
     }
 
     if meta.len() >= 2 && magic == [0x1f, 0x8b] {
-        let decoder = gzip_decoder()?;
+        let decoder = gzip_decoder(cfg.decoder_threads)?;
         let mut reader = decoder
             .open(path)
             .with_context(|| format!("failed to open {path} for decompression"))?;
@@ -191,7 +210,7 @@ fn open_input(path: &str, cfg: &StreamConfig) -> Result<Option<InputSource>> {
     }
 }
 
-fn open_stdin() -> Result<Option<InputSource>> {
+fn open_stdin(cfg: &StreamConfig) -> Result<Option<InputSource>> {
     let stdin = io::stdin();
 
     // Peek at the gzip magic without consuming more than two bytes.  The bytes
@@ -204,7 +223,7 @@ fn open_stdin() -> Result<Option<InputSource>> {
     let mut chained = Cursor::new(prefix[..n].to_vec()).chain(stdin);
 
     if n == 2 && prefix == [0x1f, 0x8b] {
-        let decoder = gzip_decoder()?;
+        let decoder = gzip_decoder(cfg.decoder_threads)?;
         let mut reader = decoder
             .stream_reader(chained)
             .context("failed to initialize gzip decoding for stdin")?;
@@ -1197,12 +1216,13 @@ fn detect_format(data: &[u8]) -> Result<(Option<Format>, usize)> {
 /// many gzip files are given at once.
 static DECODER_POOL: OnceLock<DecoderPool> = OnceLock::new();
 
-fn gzip_decoder() -> Result<Decoder> {
-    let threads = rayon::current_num_threads().max(1);
+fn gzip_decoder(thread_budget: Option<usize>) -> Result<Decoder> {
+    let available = rayon::current_num_threads().max(1);
+    let threads = thread_budget.unwrap_or(available).clamp(1, available);
 
     let pool = DECODER_POOL.get_or_init(|| {
         DecoderPool::builder()
-            .workers(threads)
+            .workers(available)
             .build()
             .expect("decoder pool workers must be non-zero")
     });
@@ -1472,6 +1492,17 @@ mod tests {
             nx: vec![10.0, 50.0, 90.0],
             stream: StreamConfig::new(32 << 20, None, false),
         }
+    }
+
+    #[test]
+    fn thread_budget_is_divided_between_concurrent_inputs() {
+        let cfg = StreamConfig::new(16 << 20, None, false).with_thread_budget(2);
+        assert_eq!(cfg.decoder_threads, Some(2));
+        assert_eq!(cfg.read_threads, Some(2));
+
+        let sequential = StreamConfig::new(16 << 20, Some(0), false).with_thread_budget(4);
+        assert_eq!(sequential.read_threads, Some(0));
+        assert_eq!(sequential.decoder_threads, Some(4));
     }
 
     /// Multi-line FASTA with mixed case, N, gaps and variable lengths.

@@ -8,7 +8,7 @@ mod util;
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
@@ -148,7 +148,7 @@ struct Fq2faArgs {
 
 #[derive(Args, Debug)]
 struct MergeArgs {
-    /// Output file (default: stdout; "-" for stdout)
+    /// Output file (default: stdout; ".gz"/".gzip" enables gzip)
     #[arg(short = 'o', long = "out-file", value_name = "FILE")]
     out_file: Option<String>,
 
@@ -374,6 +374,8 @@ fn run_fq2fa(args: Fq2faArgs, stream: &StreamConfig) -> ExitCode {
 
 fn run_merge(args: MergeArgs, stream: &StreamConfig) -> ExitCode {
     let files = input_files(&args.files);
+    let gzip_output = args.out_file.as_deref().is_some_and(is_gzip_output_path);
+    let temp_root = merge_temp_root(args.out_file.as_deref());
     let mut out = match open_output(args.out_file.as_deref()) {
         Ok(out) => out,
         Err(e) => {
@@ -382,13 +384,36 @@ fn run_merge(args: MergeArgs, stream: &StreamConfig) -> ExitCode {
         }
     };
 
-    match merge::run(&files, stream, &mut *out) {
+    match merge::run(&files, stream, &mut *out, gzip_output, &temp_root) {
         Ok(failed) => finish_output(out, failed),
         Err(e) if is_broken_pipe(&e) => finish_output(out, false),
         Err(e) => {
             eprintln!("fast merge: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn is_gzip_output_path(path: &str) -> bool {
+    if path == "-" {
+        return false;
+    }
+
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".gz") || lower.ends_with(".gzip")
+}
+
+fn merge_temp_root(out_file: Option<&str>) -> PathBuf {
+    match out_file {
+        Some(path) if path != "-" => {
+            let parent = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+            if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            }
+        }
+        _ => std::env::temp_dir(),
     }
 }
 

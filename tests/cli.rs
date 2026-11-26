@@ -1,7 +1,11 @@
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+
+use flate2::Compression;
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_fast")
@@ -336,12 +340,72 @@ fn merge_concatenates_in_order_and_rejects_mixed_formats() {
 
     let out = Command::new(bin())
         .current_dir(&dir)
+        .args(["merge", "a.fa", "b.fa", "-o", "merged.fa.gz"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let file = fs::File::open(dir.join("merged.fa.gz")).unwrap();
+    let mut decoder = MultiGzDecoder::new(file);
+    let mut merged = String::new();
+    decoder.read_to_string(&mut merged).unwrap();
+    assert_eq!(merged, ">a\nACGT\n>b\nTTTT\n");
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
         .args(["merge", "a.fa", "c.fq"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("mixed FASTA and FASTQ"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_groups_many_small_gzip_files_and_compresses_gzip_output() {
+    let dir = tempdir("merge-grouped-gzip");
+    let mut files = Vec::new();
+    let mut expected = String::new();
+
+    for i in 0..25 {
+        let name = format!("part-{i:02}.fa.gz");
+        let content = format!(">seq{i}\nACGTACGTACGT\n");
+        expected.push_str(&content);
+
+        let file = fs::File::create(dir.join(&name)).unwrap();
+        let mut encoder = GzEncoder::new(file, Compression::fast());
+        encoder.write_all(content.as_bytes()).unwrap();
+        encoder.finish().unwrap();
+        files.push(name);
+    }
+
+    let mut command = Command::new(bin());
+    command
+        .current_dir(&dir)
+        .args(["merge", "-t", "2", "-o", "merged.fa.gz"]);
+    command.args(&files);
+    let out = command.output().unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let file = fs::File::open(dir.join("merged.fa.gz")).unwrap();
+    let mut decoder = MultiGzDecoder::new(file);
+    let mut actual = String::new();
+    decoder.read_to_string(&mut actual).unwrap();
+    assert_eq!(actual, expected);
+
+    // Group temporary files must not leak into the output directory.
+    let leftovers: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".fast-merge-"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary entries: {leftovers:?}");
 
     let _ = fs::remove_dir_all(&dir);
 }
