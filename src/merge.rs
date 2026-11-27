@@ -13,11 +13,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
@@ -31,6 +32,137 @@ const MAX_FILES_PER_GROUP: usize = 100;
 const MAX_CONCURRENT_GROUPS: usize = 10;
 const MAX_GROUP_INPUT_BYTES: u64 = 64 << 20;
 const COPY_BUFFER_SIZE: usize = 1 << 20;
+const PROGRESS_BAR_WIDTH: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeMode {
+    GzipParallel,
+    FileParallel,
+}
+
+impl MergeMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::GzipParallel => "gzip parallel",
+            Self::FileParallel => "file parallel",
+        }
+    }
+}
+
+fn select_mode(grouped: bool, has_gzip: bool) -> MergeMode {
+    if !grouped && has_gzip {
+        MergeMode::GzipParallel
+    } else {
+        MergeMode::FileParallel
+    }
+}
+
+struct MergeProgress {
+    enabled: bool,
+    mode: MergeMode,
+    total: usize,
+    done: usize,
+    started: Instant,
+    last_line_len: usize,
+    finished: bool,
+}
+
+impl MergeProgress {
+    fn new(mode: MergeMode, total: usize) -> Self {
+        let enabled = io::stderr().is_terminal();
+        let mut progress = Self {
+            enabled,
+            mode,
+            total,
+            done: 0,
+            started: Instant::now(),
+            last_line_len: 0,
+            finished: false,
+        };
+        if enabled {
+            progress.draw();
+        }
+        progress
+    }
+
+    fn advance(&mut self, files: usize) {
+        self.done = self.done.saturating_add(files).min(self.total);
+        if self.enabled {
+            self.draw();
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.enabled && !self.finished {
+            self.draw();
+            eprintln!();
+            self.finished = true;
+        }
+    }
+
+    fn message(&mut self, message: &str) {
+        if !self.enabled {
+            eprintln!("{message}");
+            return;
+        }
+
+        self.clear_line();
+        eprintln!("{message}");
+        self.draw();
+    }
+
+    fn error(&mut self, path: &str, error: &dyn std::fmt::Display) {
+        self.message(&format!("fast merge: {path}: {error:#}"));
+    }
+
+    fn draw(&mut self) {
+        let line = render_line(self.mode, self.done, self.total, self.started.elapsed());
+        let padding = self.last_line_len.saturating_sub(line.len());
+        eprint!("\r{line}{}", " ".repeat(padding));
+        let _ = io::stderr().flush();
+        self.last_line_len = line.len();
+    }
+
+    fn clear_line(&mut self) {
+        if self.last_line_len == 0 {
+            return;
+        }
+
+        eprint!("\r{}\r", " ".repeat(self.last_line_len));
+        let _ = io::stderr().flush();
+        self.last_line_len = 0;
+    }
+}
+
+impl Drop for MergeProgress {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn render_line(mode: MergeMode, done: usize, total: usize, elapsed: Duration) -> String {
+    let total = total.max(1);
+    let done = done.min(total);
+    let percent = done * 100 / total;
+    let filled = done * PROGRESS_BAR_WIDTH / total;
+    let bar = format!(
+        "{}{}",
+        "#".repeat(filled),
+        "-".repeat(PROGRESS_BAR_WIDTH - filled)
+    );
+    let width = total.to_string().len();
+
+    format!(
+        "fast merge [{}] {:>width$}/{} files [{}] {:>3}%  {:.1}s",
+        mode.label(),
+        done,
+        total,
+        bar,
+        percent,
+        elapsed.as_secs_f64(),
+        width = width,
+    )
+}
 
 /// Merge files in command-line order.
 ///
@@ -44,75 +176,94 @@ pub fn run(
     gzip_output: bool,
     temp_root: &Path,
 ) -> Result<bool> {
-    if should_group(files) {
-        run_grouped(files, cfg, out, gzip_output, temp_root)
+    let grouped = should_group(files);
+    let has_gzip = !grouped && files.iter().any(|path| input_is_gzip(path));
+    let mode = select_mode(grouped, has_gzip);
+
+    if grouped {
+        run_grouped(files, cfg, out, gzip_output, temp_root, mode)
     } else {
-        run_direct(files, cfg, out, gzip_output)
+        run_direct(files, cfg, out, gzip_output, mode)
     }
 }
 
-#[derive(Debug)]
-struct FormatMismatch;
-
-impl std::fmt::Display for FormatMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("mixed FASTA and FASTQ inputs cannot be merged")
+fn input_is_gzip(path: &str) -> bool {
+    if path == "-" {
+        return false;
     }
+
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if metadata.len() < 2 {
+        return false;
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).is_ok() && magic == [0x1f, 0x8b]
 }
 
-impl std::error::Error for FormatMismatch {}
+const MIXED_FORMATS: &str = "mixed FASTA and FASTQ inputs cannot be merged";
+const OUTPUT_WRITE: &str = "failed to write merged output";
 
-#[derive(Debug)]
-struct OutputWrite;
-
-impl std::fmt::Display for OutputWrite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("failed to write merged output")
-    }
+fn is_output_failure(error: &anyhow::Error) -> bool {
+    is_broken_pipe(error) || error.downcast_ref::<&str>() == Some(&OUTPUT_WRITE)
 }
 
-impl std::error::Error for OutputWrite {}
+fn is_mixed_formats(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<&str>() == Some(&MIXED_FORMATS)
+}
 
 fn run_direct(
     files: &[String],
     cfg: &StreamConfig,
     out: &mut (dyn Write + Send),
     gzip_output: bool,
+    mode: MergeMode,
 ) -> Result<bool> {
-    if gzip_output {
-        let mut encoder = GzEncoder::new(out, Compression::default());
-        let failed = merge_files(files, cfg, &mut encoder)?;
-        encoder
-            .finish()
-            .context("failed to finish gzip-compressed output")?;
-        Ok(failed)
-    } else {
-        merge_files(files, cfg, out)
-    }
+    let mut progress = MergeProgress::new(mode, files.len());
+    let result = (|| {
+        if gzip_output {
+            let mut encoder = GzEncoder::new(out, Compression::default());
+            let failed = merge_files(files, cfg, &mut encoder, &mut progress)?;
+            encoder
+                .finish()
+                .context("failed to finish gzip-compressed output")?;
+            Ok(failed)
+        } else {
+            merge_files(files, cfg, out, &mut progress)
+        }
+    })();
+    progress.finish();
+    result
 }
 
 fn merge_files<W: Write + ?Sized>(
     files: &[String],
     cfg: &StreamConfig,
     out: &mut W,
+    progress: &mut MergeProgress,
 ) -> Result<bool> {
     let mut expected: Option<Format> = None;
     let mut failed = false;
 
     for path in files {
-        match merge_path(path, cfg, out, &mut expected) {
-            Ok(_) => {}
-            Err(e) => {
-                if is_broken_pipe(&e) || e.downcast_ref::<OutputWrite>().is_some() {
-                    return Err(e);
-                }
-                failed = true;
-                eprintln!("fast merge: {path}: {e:#}");
-                // A format mismatch makes all following output meaningless.
-                if e.downcast_ref::<FormatMismatch>().is_some() {
-                    break;
-                }
-            }
+        let result = merge_path(path, cfg, out, &mut expected);
+        progress.advance(1);
+        let Err(error) = result else {
+            continue;
+        };
+
+        if is_output_failure(&error) {
+            return Err(error);
+        }
+        failed = true;
+        progress.error(path, &error);
+        if is_mixed_formats(&error) {
+            return Ok(true);
         }
     }
 
@@ -134,7 +285,7 @@ fn merge_path<W: Write + ?Sized>(
                 file_format = Some(format);
                 if let Some(want) = *expected {
                     if want != format {
-                        return Err(FormatMismatch.into());
+                        return Err(anyhow::anyhow!(MIXED_FORMATS));
                     }
                 } else {
                     *expected = Some(format);
@@ -166,7 +317,7 @@ fn merge_path<W: Write + ?Sized>(
 
 fn write_output<W: Write + ?Sized>(out: &mut W, bytes: &[u8]) -> Result<()> {
     out.write_all(bytes)
-        .map_err(|e| anyhow::Error::new(e).context(OutputWrite))
+        .map_err(|e| anyhow::Error::new(e).context(OUTPUT_WRITE))
 }
 
 fn should_group(files: &[String]) -> bool {
@@ -196,10 +347,10 @@ fn group_size(file_count: usize) -> usize {
 
 struct GroupResult {
     path: PathBuf,
-    first_input: String,
     format: Option<Format>,
     failed: bool,
     fatal: Option<(String, anyhow::Error)>,
+    warnings: Vec<(String, anyhow::Error)>,
     usable: bool,
 }
 
@@ -209,6 +360,7 @@ fn run_grouped(
     out: &mut (dyn Write + Send),
     gzip_output: bool,
     temp_root: &Path,
+    mode: MergeMode,
 ) -> Result<bool> {
     let temp = TempDir::new(temp_root)?;
     let group_size = group_size(files.len());
@@ -223,8 +375,9 @@ fn run_grouped(
     let (result_tx, result_rx) = sync_channel::<(usize, Result<GroupResult>)>(concurrency);
     let mut expected: Option<Format> = None;
     let mut failed = false;
+    let mut progress = MergeProgress::new(mode, files.len());
 
-    std::thread::scope(|scope| -> Result<()> {
+    let result = std::thread::scope(|scope| -> Result<()> {
         for _ in 0..concurrency {
             let result_tx = result_tx.clone();
             let groups = &groups;
@@ -240,9 +393,8 @@ fn run_grouped(
                     };
 
                     let output = temp_path.join(format!("group-{index}.tmp"));
-                    let first_input = group.first().cloned().unwrap_or_default();
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        merge_group(group, group_cfg, gzip_output, output, first_input)
+                        merge_group(group, group_cfg, gzip_output, output)
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("merge worker panicked")));
 
@@ -264,12 +416,24 @@ fn run_grouped(
             ready.insert(index, result);
 
             while let Some(result) = ready.remove(&consumed) {
-                let group = result?;
+                let GroupResult {
+                    path,
+                    format,
+                    failed: group_failed,
+                    fatal,
+                    warnings,
+                    usable,
+                } = result?;
 
-                if let Some(fmt) = group.format {
+                for (path, error) in warnings {
+                    progress.error(&path, &error);
+                }
+
+                if let Some(fmt) = format {
                     match expected {
                         Some(want) if want != fmt => {
-                            eprintln!("fast merge: {}: {FormatMismatch}", group.first_input);
+                            let first = groups[consumed].first().map(String::as_str).unwrap_or("");
+                            progress.error(first, &MIXED_FORMATS);
                             failed = true;
                             return Ok(());
                         }
@@ -278,14 +442,15 @@ fn run_grouped(
                     }
                 }
 
-                if group.usable {
-                    append_group(&group.path, out)?;
-                    let _ = fs::remove_file(&group.path);
+                if usable {
+                    append_group(&path, out)?;
+                    let _ = fs::remove_file(&path);
+                    progress.advance(groups[consumed].len());
                 }
 
-                failed |= group.failed;
-                if let Some((path, error)) = group.fatal {
-                    eprintln!("fast merge: {path}: {error:#}");
+                failed |= group_failed;
+                if let Some((path, error)) = fatal {
+                    progress.error(&path, &error);
                     failed = true;
                     return Ok(());
                 }
@@ -295,8 +460,10 @@ fn run_grouped(
         }
 
         Ok(())
-    })?;
+    });
 
+    progress.finish();
+    result?;
     Ok(failed)
 }
 
@@ -305,7 +472,6 @@ fn merge_group(
     cfg: &StreamConfig,
     gzip_output: bool,
     output: PathBuf,
-    first_input: String,
 ) -> Result<GroupResult> {
     let file = File::create(&output)
         .with_context(|| format!("failed to create temporary file {}", output.display()))?;
@@ -313,46 +479,41 @@ fn merge_group(
     let mut expected: Option<Format> = None;
     let mut failed = false;
     let mut fatal = None;
+    let mut warnings = Vec::new();
     let mut usable = true;
 
     for path in files {
-        match merge_path(path, cfg, &mut writer, &mut expected) {
-            Ok(_) => {}
-            Err(e) if is_broken_pipe(&e) => {
-                fatal = Some((path.clone(), e));
-                usable = false;
-                break;
-            }
-            Err(e) if e.downcast_ref::<OutputWrite>().is_some() => {
-                fatal = Some((path.clone(), e));
-                usable = false;
-                break;
-            }
-            Err(e) => {
-                failed = true;
-                if e.downcast_ref::<FormatMismatch>().is_some() {
-                    fatal = Some((path.clone(), e));
-                    break;
-                }
-                eprintln!("fast merge: {path}: {e:#}");
-            }
+        let Err(error) = merge_path(path, cfg, &mut writer, &mut expected) else {
+            continue;
+        };
+
+        if is_output_failure(&error) {
+            usable = false;
+            fatal = Some((path.clone(), error));
+            break;
         }
+        failed = true;
+        if is_mixed_formats(&error) {
+            fatal = Some((path.clone(), error));
+            break;
+        }
+        warnings.push((path.clone(), error));
     }
 
     if usable && let Err(e) = writer.finish() {
         usable = false;
         fatal = Some((
-            first_input.clone(),
+            files.first().cloned().unwrap_or_default(),
             anyhow::Error::new(e).context("failed to finish temporary output"),
         ));
     }
 
     Ok(GroupResult {
         path: output,
-        first_input,
         format: expected,
         failed,
         fatal,
+        warnings,
         usable,
     })
 }
@@ -454,5 +615,32 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_mode_labels_cover_gzip_and_file_parallelism() {
+        assert_eq!(MergeMode::GzipParallel.label(), "gzip parallel");
+        assert_eq!(MergeMode::FileParallel.label(), "file parallel");
+        assert_eq!(select_mode(false, true), MergeMode::GzipParallel);
+        assert_eq!(select_mode(false, false), MergeMode::FileParallel);
+        assert_eq!(select_mode(true, true), MergeMode::FileParallel);
+    }
+
+    #[test]
+    fn progress_line_shows_mode_files_and_percentage() {
+        let line = render_line(MergeMode::GzipParallel, 3, 10, Duration::from_millis(1250));
+        assert!(line.starts_with("fast merge [gzip parallel]"));
+        assert!(line.contains(" 3/10 files "));
+        assert!(line.contains(" 30%"));
+
+        let line = render_line(MergeMode::FileParallel, 25, 25, Duration::from_secs(2));
+        assert!(line.starts_with("fast merge [file parallel]"));
+        assert!(line.contains("25/25 files"));
+        assert!(line.contains("100%"));
     }
 }

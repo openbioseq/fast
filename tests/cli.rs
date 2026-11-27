@@ -238,7 +238,13 @@ fn wrapped_fastq_is_supported_end_to_end() {
     assert!(out.status.success());
 
     let text = String::from_utf8(out.stdout).unwrap();
-    let fields: Vec<&str> = text.lines().nth(1).unwrap().split('\t').map(str::trim).collect();
+    let fields: Vec<&str> = text
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split('\t')
+        .map(str::trim)
+        .collect();
     assert_eq!(fields[1..5].join(" "), "FASTQ DNA 3 300");
 
     let out = Command::new(bin())
@@ -259,7 +265,10 @@ fn wrapped_fastq_is_supported_end_to_end() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), &body[..body.find("@r2").unwrap()]);
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        &body[..body.find("@r2").unwrap()]
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -333,6 +342,7 @@ fn merge_concatenates_in_order_and_rejects_mixed_formats() {
         .output()
         .unwrap();
     assert!(out.status.success());
+    assert!(out.stderr.is_empty());
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
         ">a\nACGT\n>b\nTTTT\n"
@@ -502,16 +512,7 @@ fn sample_result_is_independent_of_block_size() {
         Command::new(bin())
             .current_dir(&dir)
             .args([
-                "sample",
-                "-s",
-                "0.37",
-                "--seed",
-                "123",
-                "-t",
-                "4",
-                "-B",
-                block_size,
-                "a.fa",
+                "sample", "-s", "0.37", "--seed", "123", "-t", "4", "-B", block_size, "a.fa",
             ])
             .output()
             .unwrap()

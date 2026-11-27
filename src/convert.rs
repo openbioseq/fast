@@ -20,47 +20,43 @@ use crate::parser::{Format, StreamConfig, plan_chunks, stream_path_map};
 /// blocks are converted on several threads, then their buffers are written in
 /// input order.
 pub fn fa2fq(path: &str, qual: u8, cfg: &StreamConfig, out: &mut (dyn Write + Send)) -> Result<()> {
-    stream_path_map(
-        path,
-        cfg,
-        |body, format, _eof| -> Result<Vec<Vec<u8>>> {
-            if format != Format::Fasta {
-                bail!("expected FASTA input, found {}", format.label());
-            }
-
-            plan_chunks(body, Format::Fasta)
-                .par_iter()
-                .map(|&(start, end)| {
-                    convert_fasta_chunk(&body[start..end], qual)
-                        .with_context(|| format!("records in byte range {start}..{end}"))
-                })
-                .collect()
-        },
-        |chunks| {
-            for chunk in chunks {
-                out.write_all(&chunk)?;
-            }
-            Ok(true)
-        },
-    )?;
-
-    Ok(())
+    let convert = |d: &[u8]| convert_fasta_chunk(d, qual);
+    convert_stream(path, cfg, Format::Fasta, convert, out)
 }
 
 /// Convert FASTQ to FASTA, dropping quality scores.
 pub fn fq2fa(path: &str, cfg: &StreamConfig, out: &mut (dyn Write + Send)) -> Result<()> {
+    convert_stream(path, cfg, Format::Fastq, convert_fastq_chunk, out)
+}
+
+/// Convert every record-aligned chunk of a stream with `convert`, then write the
+/// chunk buffers in input order.
+fn convert_stream<F>(
+    path: &str,
+    cfg: &StreamConfig,
+    input_format: Format,
+    convert: F,
+    out: &mut (dyn Write + Send),
+) -> Result<()>
+where
+    F: Fn(&[u8]) -> Result<Vec<u8>> + Sync,
+{
     stream_path_map(
         path,
         cfg,
         |body, format, _eof| -> Result<Vec<Vec<u8>>> {
-            if format != Format::Fastq {
-                bail!("expected FASTQ input, found {}", format.label());
+            if format != input_format {
+                bail!(
+                    "expected {} input, found {}",
+                    input_format.label(),
+                    format.label()
+                );
             }
 
-            plan_chunks(body, Format::Fastq)
+            plan_chunks(body, input_format)
                 .par_iter()
                 .map(|&(start, end)| {
-                    convert_fastq_chunk(&body[start..end])
+                    convert(&body[start..end])
                         .with_context(|| format!("records in byte range {start}..{end}"))
                 })
                 .collect()

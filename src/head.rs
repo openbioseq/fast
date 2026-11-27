@@ -22,6 +22,16 @@ struct HeadCut {
     reached: bool,
 }
 
+impl HeadCut {
+    fn new(cut: usize, records: u64, reached: bool) -> Self {
+        Self {
+            cut,
+            records,
+            reached,
+        }
+    }
+}
+
 /// Copy up to `*remaining` records from one input, decrementing the counter.
 fn head_path(
     path: &str,
@@ -33,7 +43,6 @@ fn head_path(
         return Ok(());
     }
 
-    let mut wrote_any = false;
     let mut last_byte = None;
 
     stream_path(path, cfg, |body, format, eof| {
@@ -48,7 +57,6 @@ fn head_path(
 
         if cut.cut > 0 {
             out.write_all(&body[..cut.cut])?;
-            wrote_any = true;
             last_byte = Some(body[cut.cut - 1]);
         }
 
@@ -59,7 +67,7 @@ fn head_path(
 
     // Keep concatenated output valid when the source's final line has no
     // trailing newline.
-    if wrote_any && last_byte != Some(b'\n') {
+    if last_byte.is_some_and(|byte| byte != b'\n') {
         out.write_all(b"\n")?;
     }
 
@@ -68,7 +76,12 @@ fn head_path(
 
 /// Run `head` over every input.  `num` is the total number of records to print
 /// across all inputs, matching `seqkit head`.
-pub fn run(files: &[String], num: u64, cfg: &StreamConfig, out: &mut (dyn Write + Send)) -> Result<bool> {
+pub fn run(
+    files: &[String],
+    num: u64,
+    cfg: &StreamConfig,
+    out: &mut (dyn Write + Send),
+) -> Result<bool> {
     let mut remaining = num;
     let mut failed = false;
 
@@ -91,39 +104,22 @@ pub fn run(files: &[String], num: u64, cfg: &StreamConfig, out: &mut (dyn Write 
 
 fn find_fasta_cut(data: &[u8], remaining: u64) -> HeadCut {
     if remaining == 0 {
-        return HeadCut {
-            cut: 0,
-            records: 0,
-            reached: true,
-        };
+        return HeadCut::new(0, 0, true);
     }
 
     if data.is_empty() {
-        return HeadCut {
-            cut: 0,
-            records: 0,
-            reached: false,
-        };
+        return HeadCut::new(0, 0, false);
     }
 
     // The first record starts at byte 0 and is not counted by
     // `scan_fasta`.
     let scan = scan_fasta(data, remaining);
 
-    match scan.pos {
-        Some(cut) => HeadCut {
-            cut,
-            records: remaining,
-            reached: true,
-        },
-        None => {
-            let total = scan.total + 1;
-            HeadCut {
-                cut: data.len(),
-                records: total,
-                reached: total == remaining,
-            }
-        }
+    if let Some(cut) = scan.pos {
+        HeadCut::new(cut, remaining, true)
+    } else {
+        let total = scan.total + 1;
+        HeadCut::new(data.len(), total, total == remaining)
     }
 }
 
@@ -136,86 +132,46 @@ struct Scan {
     total: u64,
 }
 
-/// Count `>` bytes that start a line (and therefore a FASTA record), excluding
-/// the initial record at byte 0.
-fn count_fasta_extra_starts(data: &[u8], start: usize, end: usize) -> u64 {
+/// Count `>` bytes that start a line in `data[start..end]`, excluding the
+/// initial record at byte 0.  Returns the count and, when `stop_at` is
+/// reached, the byte offset of that record start.
+fn scan_fasta_starts(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    stop_at: Option<u64>,
+) -> (u64, Option<usize>) {
     let mut count = 0;
     let mut i = start.max(1);
 
     while i < end {
-        match memchr(b'>', &data[i..end]) {
-            Some(rel) => {
-                let pos = i + rel;
-                if data[pos - 1] == b'\n' {
-                    count += 1;
-                }
-                i = pos + 1;
+        let Some(rel) = memchr(b'>', &data[i..end]) else {
+            break;
+        };
+        let pos = i + rel;
+        if data[pos - 1] == b'\n' {
+            count += 1;
+            if stop_at == Some(count) {
+                return (count, Some(pos));
             }
-            None => break,
         }
+        i = pos + 1;
     }
 
-    count
-}
-
-fn find_fasta_extra_start(data: &[u8], start: usize, end: usize, n: u64) -> Option<usize> {
-    let mut count = 0;
-    let mut i = start.max(1);
-
-    while i < end {
-        match memchr(b'>', &data[i..end]) {
-            Some(rel) => {
-                let pos = i + rel;
-                if data[pos - 1] == b'\n' {
-                    count += 1;
-                    if count == n {
-                        return Some(pos);
-                    }
-                }
-                i = pos + 1;
-            }
-            None => break,
-        }
-    }
-
-    None
+    (count, None)
 }
 
 fn scan_fasta(data: &[u8], target: u64) -> Scan {
     let ranges = parallel_ranges(data.len());
 
     if ranges.len() <= 1 || target <= 1024 || data.len() < (2 << 20) {
-        let mut count = 0u64;
-        let mut i = 1;
-
-        while i < data.len() {
-            match memchr(b'>', &data[i..]) {
-                Some(rel) => {
-                    let pos = i + rel;
-                    if data[pos - 1] == b'\n' {
-                        count += 1;
-                        if count == target {
-                            return Scan {
-                                pos: Some(pos),
-                                total: count,
-                            };
-                        }
-                    }
-                    i = pos + 1;
-                }
-                None => break,
-            }
-        }
-
-        return Scan {
-            pos: None,
-            total: count,
-        };
+        let (total, pos) = scan_fasta_starts(data, 1, data.len(), Some(target));
+        return Scan { pos, total };
     }
 
     let counts: Vec<u64> = ranges
         .par_iter()
-        .map(|&(start, end)| count_fasta_extra_starts(data, start, end))
+        .map(|&(start, end)| scan_fasta_starts(data, start, end, None).0)
         .collect();
 
     let total: u64 = counts.iter().sum();
@@ -228,8 +184,11 @@ fn scan_fasta(data: &[u8], target: u64) -> Scan {
         if before + count >= target {
             let (start, end) = ranges[i];
             let need = target - before;
-            let pos = find_fasta_extra_start(data, start, end, need)
-                .or_else(|| find_fasta_extra_start(data, start, data.len(), need));
+            let (_, pos) = scan_fasta_starts(data, start, end, Some(need));
+            let pos = pos.or_else(|| {
+                let (_, pos) = scan_fasta_starts(data, start, data.len(), Some(need));
+                pos
+            });
             return Scan { pos, total };
         }
         before += count;
@@ -240,11 +199,7 @@ fn scan_fasta(data: &[u8], target: u64) -> Scan {
 
 fn find_fastq_cut(data: &[u8], remaining: u64, eof: bool) -> HeadCut {
     if remaining == 0 {
-        return HeadCut {
-            cut: 0,
-            records: 0,
-            reached: true,
-        };
+        return HeadCut::new(0, 0, true);
     }
 
     // Walk complete records from the start of the block.  The block is
@@ -264,11 +219,7 @@ fn find_fastq_cut(data: &[u8], remaining: u64, eof: bool) -> HeadCut {
     }
 
     if records == remaining {
-        return HeadCut {
-            cut: pos,
-            records,
-            reached: true,
-        };
+        return HeadCut::new(pos, records, true);
     }
 
     // The block contains fewer than `remaining` records.  At EOF the final
@@ -277,17 +228,9 @@ fn find_fastq_cut(data: &[u8], remaining: u64, eof: bool) -> HeadCut {
     // complete record.
     if eof {
         let extra = u64::from(pos < data.len());
-        HeadCut {
-            cut: data.len(),
-            records: records + extra,
-            reached: true,
-        }
+        HeadCut::new(data.len(), records + extra, true)
     } else {
-        HeadCut {
-            cut: data.len(),
-            records,
-            reached: false,
-        }
+        HeadCut::new(data.len(), records, false)
     }
 }
 

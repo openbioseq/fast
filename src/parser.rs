@@ -25,7 +25,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
@@ -55,9 +54,9 @@ impl Format {
     }
 }
 
-/// FASTQ records are parsed exactly: the common four-line form takes a fast
-/// path and wrapped (multi-line) sequence/quality records fall back to a
-/// general record-boundary walk.
+// FASTQ records are parsed exactly: the common four-line form takes a fast
+// path and wrapped (multi-line) sequence/quality records fall back to a
+// general record-boundary walk.
 
 /// Streaming input configuration shared by all subcommands.
 #[derive(Clone, Debug)]
@@ -120,7 +119,6 @@ pub struct Config {
 }
 
 const DEFAULT_READ_THREADS: usize = 32;
-const DEFAULT_NETWORK_READ_THREADS: usize = 32;
 const MAX_READ_THREADS: usize = 32;
 
 /// Process one file and produce display-ready statistics.
@@ -154,8 +152,10 @@ fn finish_summary((stats, format): (ChunkStats, Option<Format>), cfg: &Config) -
 
 /// A streaming input source.  `fill` returns decompressed (or plain) bytes;
 /// `compressed` selects the gzip pipeline parameters.
+type Fill = Box<dyn FnMut(&mut [u8]) -> Result<usize> + Send>;
+
 struct InputSource {
-    fill: Box<dyn FnMut(&mut [u8]) -> Result<usize> + Send>,
+    fill: Fill,
     compressed: bool,
 }
 
@@ -189,19 +189,15 @@ fn open_input(path: &str, cfg: &StreamConfig) -> Result<Option<InputSource>> {
             .open(path)
             .with_context(|| format!("failed to open {path} for decompression"))?;
         Ok(Some(InputSource {
-            fill: Box::new(move |buf| {
-                read_up_to(&mut reader, buf).context("failed to read input")
-            }),
+            fill: Box::new(move |buf| read_up_to(&mut reader, buf).context("failed to read input")),
             compressed: true,
         }))
     } else {
-        let (read_threads, prefetch) = read_strategy(path, cfg.read_threads);
         let mut filler = FileFiller {
             file,
             offset: 0,
             len: meta.len(),
-            read_threads,
-            prefetch,
+            read_threads: cfg.read_threads.unwrap_or(DEFAULT_READ_THREADS),
         };
         Ok(Some(InputSource {
             fill: Box::new(move |buf| filler.fill(buf)),
@@ -228,9 +224,7 @@ fn open_stdin(cfg: &StreamConfig) -> Result<Option<InputSource>> {
             .stream_reader(chained)
             .context("failed to initialize gzip decoding for stdin")?;
         Ok(Some(InputSource {
-            fill: Box::new(move |buf| {
-                read_up_to(&mut reader, buf).context("failed to read input")
-            }),
+            fill: Box::new(move |buf| read_up_to(&mut reader, buf).context("failed to read input")),
             compressed: true,
         }))
     } else {
@@ -313,22 +307,6 @@ where
     let cfg = effective_config(cfg, source.compressed);
     let workers = pipeline_workers(source.compressed, cfg.block_size);
     stream_blocks_map(&cfg, path, source.fill, workers, process, consume)
-}
-
-fn read_strategy(path: &str, read_threads: Option<usize>) -> (usize, bool) {
-    match read_threads {
-        Some(n) => (n, n > 0),
-        None => match fs_kind(Path::new(path)) {
-            // High-latency network storage: more outstanding requests help,
-            // while fadvise is usually a no-op or counterproductive.
-            FsKind::Network => (DEFAULT_NETWORK_READ_THREADS, false),
-            // Large RAID arrays and SSDs both benefit from queue depth;
-            // adjacent pieces keep the access pattern sequential.
-            FsKind::Rotational | FsKind::NonRotational | FsKind::Unknown => {
-                (DEFAULT_READ_THREADS, true)
-            }
-        },
-    }
 }
 
 /// Read and parse blocks from a `Read` source until EOF.
@@ -1083,14 +1061,7 @@ fn parse_fastq(slice: &[u8], opts: &StatOptions, capture_alphabet: bool) -> Resu
 
             let seq = strip_cr(&slice[seq_start..seq_end]);
             let qual = strip_cr(&slice[qual_start..qual_end]);
-            add_fastq_stats(
-                &mut stats,
-                seq,
-                qual,
-                opts,
-                capture_alphabet,
-                name,
-            )?;
+            add_fastq_stats(&mut stats, seq, qual, opts, capture_alphabet, name)?;
 
             pos = end;
             continue;
@@ -1261,7 +1232,6 @@ struct FileFiller {
     offset: u64,
     len: u64,
     read_threads: usize,
-    prefetch: bool,
 }
 
 impl FileFiller {
@@ -1274,81 +1244,7 @@ impl FileFiller {
             self.read_threads,
         )?;
 
-        // Ask the kernel to prefetch the next block while the parser works on
-        // the current one.  This keeps I/O in flight without another buffer.
-        #[cfg(target_os = "linux")]
-        if self.prefetch && self.offset < self.len {
-            use std::os::unix::io::AsRawFd;
-
-            let bytes = (self.len - self.offset).min(buf.len() as u64) as libc::off_t;
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    self.offset as libc::off_t,
-                    bytes,
-                    libc::POSIX_FADV_WILLNEED,
-                );
-            }
-        }
-
         Ok(n)
-    }
-}
-
-/// Filesystem classes relevant to the read strategy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FsKind {
-    Rotational,
-    NonRotational,
-    Network,
-    Unknown,
-}
-
-#[cfg(target_os = "linux")]
-fn fs_kind(path: &Path) -> FsKind {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    const NFS: i64 = 0x0000_6969;
-    const SMB: i64 = 0x0000_517b;
-    const SMB2: i64 = 0xfe53_4d42;
-    const CIFS: i64 = 0xff53_4d42;
-    const FUSE: i64 = 0x6573_5546;
-    const AFS: i64 = 0x5346_414f;
-    const LUSTRE: i64 = 0x0bd0_0bd0;
-    const CEPH: i64 = 0x00c3_6400;
-    const GPFS: i64 = 0x4750_4653;
-
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return FsKind::Unknown;
-    };
-
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return FsKind::Unknown;
-    }
-
-    let f_type = stat.f_type as i64;
-    if matches!(
-        f_type,
-        NFS | SMB | SMB2 | CIFS | FUSE | AFS | LUSTRE | CEPH | GPFS
-    ) {
-        return FsKind::Network;
-    }
-
-    match is_rotational(path) {
-        Some(true) => FsKind::Rotational,
-        Some(false) => FsKind::NonRotational,
-        None => FsKind::Unknown,
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fs_kind(path: &Path) -> FsKind {
-    match is_rotational(path) {
-        Some(true) => FsKind::Rotational,
-        Some(false) => FsKind::NonRotational,
-        None => FsKind::Unknown,
     }
 }
 
@@ -1357,34 +1253,6 @@ fn report_progress(label: &str, bytes: u64, elapsed: Duration) {
     let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let mib_per_second = bytes as f64 / (1024.0 * 1024.0) / seconds;
     eprintln!("{label}: {gib:.2} GiB read, {mib_per_second:.0} MiB/s");
-}
-
-/// Report whether the filesystem holding `path` lives on a rotational device.
-///
-/// Returns `None` when this cannot be determined (e.g. network filesystems),
-/// in which case the caller keeps the parallel read strategy.
-#[cfg(target_os = "linux")]
-fn is_rotational(path: &Path) -> Option<bool> {
-    use std::os::unix::fs::MetadataExt;
-
-    let metadata = std::fs::metadata(path).ok()?;
-    let device = metadata.dev();
-
-    let major = libc::major(device);
-    let minor = libc::minor(device);
-    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-
-    let link = link.to_string_lossy();
-    let name = link.rsplit("block/").next()?.split('/').next()?.to_string();
-
-    let rotational = std::fs::read_to_string(format!("/sys/block/{name}/queue/rotational")).ok()?;
-
-    Some(rotational.trim() == "1")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn is_rotational(_path: &Path) -> Option<bool> {
-    None
 }
 
 /// Read one block using positional reads.
@@ -1492,6 +1360,87 @@ mod tests {
             nx: vec![10.0, 50.0, 90.0],
             stream: StreamConfig::new(32 << 20, None, false),
         }
+    }
+
+    #[test]
+    fn mixed_line_endings_are_parsed_per_record() {
+        let fastq = b"@a\r\nACGT\r\n+\r\nIIII\r\n@b\nAAAA\n+\nIIII\n";
+        for all in [false, true] {
+            let stats = parse_fastq(fastq, &config(all).stats, true).unwrap();
+            assert_eq!(stats.count, 2);
+            assert_eq!(stats.sum_len, 8);
+            assert_eq!(stats.min_len, 4);
+            assert_eq!(stats.max_len, 4);
+        }
+
+        let empty = b"@a\n\r\n+\n\n";
+        for all in [false, true] {
+            let stats = parse_fastq(empty, &config(all).stats, true).unwrap();
+            assert_eq!(stats.count, 1);
+            assert_eq!(stats.sum_len, 0);
+        }
+
+        let fasta = b">a\nACGT\n>b\nAAAA\r\n";
+        for all in [false, true] {
+            let stats = parse_fasta(fasta, &config(all).stats, true).unwrap();
+            assert_eq!(stats.count, 2);
+            assert_eq!(stats.sum_len, 8);
+        }
+    }
+
+    #[test]
+    fn malformed_fastq_is_rejected() {
+        let malformed: &[&[u8]] = &[
+            b"@a\nACGT\n+\nIII\n",
+            b"@a\nACGT\n+\nIIIII\n",
+            b"@a\nACGT\nIIII\n",
+            b"@a\nAC\nGT\n+\nIII\n",
+            b"@a\nACGT\n+\nIIII\njunk",
+            b"@",
+            b"@a\nACGT\n+\nIIII\n@",
+        ];
+
+        for input in malformed {
+            assert!(
+                parse_fastq(input, &config(true).stats, true).is_err(),
+                "malformed FASTQ was accepted: {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn fastq_zero_length_record_without_sequence_line_is_accepted() {
+        let stats = parse_fastq(b"@a\n+\n", &config(true).stats, true).unwrap();
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.sum_len, 0);
+    }
+
+    #[test]
+    fn fasta_requires_a_non_empty_name() {
+        let malformed: &[&[u8]] = &[
+            b">",
+            b">\nACGT\n",
+            b"> \nACGT\n",
+            b">\t\nACGT\n",
+            b">\r\nACGT\n",
+            b">a\nAC\n>\nTT\n",
+        ];
+
+        for input in malformed {
+            assert!(
+                parse_fasta(input, &config(true).stats, true).is_err(),
+                "FASTA record without a name was accepted: {:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn fasta_ignores_a_bare_cr_at_the_start_of_a_sequence_line() {
+        let stats = parse_fasta(b">a\n\rCGT\n", &config(true).stats, true).unwrap();
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.sum_len, 3);
     }
 
     #[test]

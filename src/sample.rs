@@ -86,6 +86,30 @@ fn target_count(total: u64, proportion: f64) -> u64 {
     }
 }
 
+fn ensure_file_format(current: &mut Option<Format>, format: Format) -> Result<()> {
+    match *current {
+        Some(have) if have != format => bail!(
+            "input format changed mid-file ({} -> {})",
+            have.label(),
+            format.label()
+        ),
+        None => *current = Some(format),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn merge_input_format(common: &mut Option<Format>, format: Option<Format>) -> Result<()> {
+    match (format, *common) {
+        (Some(format), Some(have)) if have != format => {
+            bail!("mixed FASTA and FASTQ inputs cannot be sampled together");
+        }
+        (Some(format), None) => *common = Some(format),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn count_inputs(files: &[String], cfg: &StreamConfig) -> Result<u64> {
     let mut total = 0u64;
     let mut common_format: Option<Format> = None;
@@ -95,16 +119,7 @@ fn count_inputs(files: &[String], cfg: &StreamConfig) -> Result<u64> {
         total = total
             .checked_add(count)
             .context("record count overflowed u64")?;
-
-        if let Some(format) = format {
-            match common_format {
-                Some(common) if common != format => {
-                    bail!("mixed FASTA and FASTQ inputs cannot be sampled together");
-                }
-                None => common_format = Some(format),
-                _ => {}
-            }
-        }
+        merge_input_format(&mut common_format, format)?;
     }
 
     Ok(total)
@@ -115,18 +130,7 @@ fn count_path(path: &str, cfg: &StreamConfig) -> Result<(u64, Option<Format>)> {
     let mut file_format: Option<Format> = None;
 
     let detected = stream_path(path, cfg, |body, format, eof| {
-        match file_format {
-            Some(have) if have != format => {
-                bail!(
-                    "input format changed mid-file ({} -> {})",
-                    have.label(),
-                    format.label()
-                );
-            }
-            None => file_format = Some(format),
-            _ => {}
-        }
-
+        ensure_file_format(&mut file_format, format)?;
         total = total
             .checked_add(count_body(body, format, eof)?)
             .context("record count overflowed u64")?;
@@ -137,15 +141,9 @@ fn count_path(path: &str, cfg: &StreamConfig) -> Result<(u64, Option<Format>)> {
 }
 
 fn count_body(body: &[u8], format: Format, eof: bool) -> Result<u64> {
-    let chunks = plan_chunks(body, format);
-    let counts: Vec<Result<u64>> = chunks
-        .par_iter()
-        .map(|&(start, end)| {
-            let last = eof && end == body.len();
-            count_chunk(&body[start..end], format, last)
-                .with_context(|| format!("records in byte range {start}..{end}"))
-        })
-        .collect();
+    let counts = map_chunks(body, format, eof, |start, end, last| {
+        count_chunk(&body[start..end], format, last)
+    });
 
     let mut total = 0u64;
     for count in counts {
@@ -154,6 +152,21 @@ fn count_body(body: &[u8], format: Format, eof: bool) -> Result<u64> {
             .context("record count overflowed u64")?;
     }
     Ok(total)
+}
+
+fn map_chunks<T, F>(body: &[u8], format: Format, eof: bool, process: F) -> Vec<Result<T>>
+where
+    T: Send,
+    F: Fn(usize, usize, bool) -> Result<T> + Sync + Send,
+{
+    plan_chunks(body, format)
+        .par_iter()
+        .map(|&(start, end)| {
+            let last = eof && end == body.len();
+            process(start, end, last)
+                .with_context(|| format!("records in byte range {start}..{end}"))
+        })
+        .collect()
 }
 
 fn count_chunk(data: &[u8], format: Format, final_chunk: bool) -> Result<u64> {
@@ -201,27 +214,11 @@ fn sample_path(
     let mut file_format: Option<Format> = None;
 
     stream_path(path, cfg, |body, format, eof| {
-        match file_format {
-            Some(have) if have != format => {
-                bail!(
-                    "input format changed mid-file ({} -> {})",
-                    have.label(),
-                    format.label()
-                );
-            }
-            None => file_format = Some(format),
-            _ => {}
-        }
+        ensure_file_format(&mut file_format, format)?;
 
-        let chunks = plan_chunks(body, format);
-        let spans: Vec<Result<Vec<RecordSpan>>> = chunks
-            .par_iter()
-            .map(|&(start, end)| {
-                let last = eof && end == body.len();
-                collect_records(&body[start..end], format, last, seed, start)
-                    .with_context(|| format!("records in byte range {start}..{end}"))
-            })
-            .collect();
+        let spans = map_chunks(body, format, eof, |start, end, last| {
+            collect_records(&body[start..end], format, last, seed, start)
+        });
 
         let mut selected = Vec::new();
         for chunk in spans {
@@ -353,7 +350,7 @@ fn sample_threshold(
     cfg: &StreamConfig,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let mut expected: Option<Format> = None;
+    let mut common_format: Option<Format> = None;
     let mut out_state = OutputState::default();
 
     for path in files {
@@ -361,15 +358,11 @@ fn sample_threshold(
             path,
             cfg,
             |body, format, eof| -> Result<Vec<Vec<u8>>> {
-                let chunks = plan_chunks(body, format);
-                chunks
-                    .par_iter()
-                    .map(|&(start, end)| {
-                        let last = eof && end == body.len();
-                        filter_chunk(&body[start..end], format, last, seed, proportion)
-                            .with_context(|| format!("records in byte range {start}..{end}"))
-                    })
-                    .collect()
+                map_chunks(body, format, eof, |start, end, last| {
+                    filter_chunk(&body[start..end], format, last, seed, proportion)
+                })
+                .into_par_iter()
+                .collect()
             },
             |chunks| {
                 let mut selected = Vec::new();
@@ -382,15 +375,7 @@ fn sample_threshold(
         );
 
         let detected = result.with_context(|| path.clone())?;
-        if let Some(format) = detected {
-            match expected {
-                Some(want) if want != format => {
-                    bail!("mixed FASTA and FASTQ inputs cannot be sampled together");
-                }
-                None => expected = Some(format),
-                _ => {}
-            }
-        }
+        merge_input_format(&mut common_format, detected)?;
     }
 
     Ok(())

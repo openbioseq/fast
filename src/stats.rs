@@ -70,89 +70,79 @@ impl Alphabet {
     }
 }
 
-#[inline]
-fn is_dna(b: u8) -> bool {
-    matches!(
-        b,
-        b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't' | b'N' | b'n' | b' ' | b'-' | b'.'
-    )
+const GC: u8 = 1 << 0;
+const NUC_N: u8 = 1 << 1;
+const PROT_N: u8 = 1 << 2;
+const DNA: u8 = 1 << 3;
+const RNA: u8 = 1 << 4;
+const DNA_REDUNDANT: u8 = 1 << 5;
+const RNA_REDUNDANT: u8 = 1 << 6;
+const PROTEIN: u8 = 1 << 7;
+
+/// Per-byte base counts and alphabet membership, built at compile time.
+static BYTE_CLASS: [u8; 256] = build_byte_class();
+
+const fn build_byte_class() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let upper = (i as u8).to_ascii_uppercase();
+        let mut flags = 0u8;
+        let dna = matches!(upper, b'A' | b'C' | b'G' | b'T' | b'N' | b' ' | b'-' | b'.');
+        let rna = matches!(upper, b'A' | b'C' | b'G' | b'U' | b'N' | b' ' | b'-' | b'.');
+        let ambiguity = matches!(
+            upper,
+            b'R' | b'Y' | b'S' | b'W' | b'K' | b'M' | b'B' | b'D' | b'H' | b'V'
+        );
+        if matches!(upper, b'G' | b'C') {
+            flags |= GC;
+        }
+        if upper == b'N' {
+            flags |= NUC_N;
+        }
+        if upper == b'X' {
+            flags |= PROT_N;
+        }
+        if dna {
+            flags |= DNA | DNA_REDUNDANT;
+        }
+        if rna {
+            flags |= RNA | RNA_REDUNDANT;
+        }
+        if ambiguity {
+            flags |= DNA_REDUNDANT | RNA_REDUNDANT;
+        }
+        if (i as u8).is_ascii_alphabetic() || matches!(i as u8, b'*' | b'_' | b'.' | b'-' | b' ') {
+            flags |= PROTEIN;
+        }
+        table[i] = flags;
+        i += 1;
+    }
+    table
 }
 
 #[inline]
-fn is_rna(b: u8) -> bool {
-    matches!(
-        b,
-        b'A' | b'C' | b'G' | b'U' | b'a' | b'c' | b'g' | b'u' | b'N' | b'n' | b' ' | b'-' | b'.'
-    )
-}
-
-#[inline]
-fn is_ambiguity(b: u8) -> bool {
-    matches!(
-        b,
-        b'R' | b'Y'
-            | b'S'
-            | b'W'
-            | b'K'
-            | b'M'
-            | b'B'
-            | b'D'
-            | b'H'
-            | b'V'
-            | b'r'
-            | b'y'
-            | b's'
-            | b'w'
-            | b'k'
-            | b'm'
-            | b'b'
-            | b'd'
-            | b'h'
-            | b'v'
-    )
-}
-
-#[inline]
-fn is_dna_redundant(b: u8) -> bool {
-    is_dna(b) || is_ambiguity(b)
-}
-
-#[inline]
-fn is_rna_redundant(b: u8) -> bool {
-    is_rna(b) || is_ambiguity(b)
-}
-
-/// Protein alphabet used by shenwei356/bio: all letters plus `* _ . -` and space.
-#[inline]
-fn is_protein(b: u8) -> bool {
-    b.is_ascii_alphabetic() || matches!(b, b'*' | b'_' | b'.' | b'-' | b' ')
+fn all_class(seq: &[u8], class: u8) -> bool {
+    seq.iter().all(|&b| (BYTE_CLASS[b as usize] & class) != 0)
 }
 
 /// Guess the alphabet from (a prefix of) one sequence.
 pub fn guess_alphabet(seq: &[u8]) -> Alphabet {
-    let s = if seq.len() > ALPHABET_GUESS_LEN {
-        &seq[..ALPHABET_GUESS_LEN]
-    } else {
-        seq
-    };
+    let s = &seq[..seq.len().min(ALPHABET_GUESS_LEN)];
 
     if s.is_empty() {
         return Alphabet::Unlimit;
     }
-    if s.iter().all(|&b| is_dna(b)) {
-        return Alphabet::Dna;
-    }
-    if s.iter().all(|&b| is_rna(b)) {
-        return Alphabet::Rna;
-    }
-    if s.iter().all(|&b| is_dna_redundant(b)) {
-        return Alphabet::DnaRedundant;
-    }
-    if s.iter().all(|&b| is_rna_redundant(b)) {
-        return Alphabet::RnaRedundant;
-    }
-    if s.iter().all(|&b| is_protein(b)) {
-        return Alphabet::Protein;
+    for (class, alphabet) in [
+        (DNA, Alphabet::Dna),
+        (RNA, Alphabet::Rna),
+        (DNA_REDUNDANT, Alphabet::DnaRedundant),
+        (RNA_REDUNDANT, Alphabet::RnaRedundant),
+        (PROTEIN, Alphabet::Protein),
+    ] {
+        if all_class(s, class) {
+            return alphabet;
+        }
     }
     Alphabet::Unlimit
 }
@@ -208,21 +198,13 @@ impl ChunkStats {
 
         if opts.all {
             // One pass over the sequence: GC, N/n, X/x and gaps.
-            let mut gc = 0u64;
-            let mut n_nuc = 0u64;
-            let mut n_prot = 0u64;
-            let mut gaps = 0u64;
             for &b in seq {
-                let f = BASE_CLASS[b as usize];
-                gc += (f & 1) as u64;
-                n_nuc += ((f >> 1) & 1) as u64;
-                n_prot += ((f >> 2) & 1) as u64;
-                gaps += opts.gap[b as usize] as u64;
+                let f = BYTE_CLASS[b as usize];
+                self.gc += ((f & GC) != 0) as u64;
+                self.n_nuc += ((f & NUC_N) != 0) as u64;
+                self.n_prot += ((f & PROT_N) != 0) as u64;
+                self.gaps += opts.gap[b as usize] as u64;
             }
-            self.gc += gc;
-            self.n_nuc += n_nuc;
-            self.n_prot += n_prot;
-            self.gaps += gaps;
 
             if let Some(q) = qual {
                 if q.len() != len {
@@ -259,56 +241,28 @@ impl ChunkStats {
     }
 
     pub fn merge(&mut self, other: ChunkStats) {
-        if other.count == 0 {
-            if self.alphabet.is_none() {
-                self.alphabet = other.alphabet;
+        if other.count > 0 {
+            self.count += other.count;
+            self.sum_len += other.sum_len;
+            self.min_len = self.min_len.min(other.min_len);
+            self.max_len = self.max_len.max(other.max_len);
+            self.gc += other.gc;
+            self.n_nuc += other.n_nuc;
+            self.n_prot += other.n_prot;
+            self.gaps += other.gaps;
+            for (dst, src) in self.qual_hist.iter_mut().zip(other.qual_hist) {
+                *dst += src;
             }
-            return;
+            self.lengths.extend(other.lengths);
         }
-
-        self.count += other.count;
-        self.sum_len += other.sum_len;
-        self.min_len = self.min_len.min(other.min_len);
-        self.max_len = self.max_len.max(other.max_len);
-        self.gc += other.gc;
-        self.n_nuc += other.n_nuc;
-        self.n_prot += other.n_prot;
-        self.gaps += other.gaps;
-        for (dst, src) in self.qual_hist.iter_mut().zip(other.qual_hist) {
-            *dst += src;
-        }
-        self.lengths.extend(other.lengths);
         if self.alphabet.is_none() {
             self.alphabet = other.alphabet;
         }
     }
 }
 
-/// Byte classes: bit 0 = GC, bit 1 = N/n, bit 2 = X/x.
-static BASE_CLASS: [u8; 256] = build_base_class();
-
-const fn build_base_class() -> [u8; 256] {
-    let mut table = [0u8; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let b = i as u8;
-        let mut flags = 0u8;
-        if matches!(b, b'G' | b'C' | b'g' | b'c') {
-            flags |= 1;
-        }
-        if matches!(b, b'N' | b'n') {
-            flags |= 2;
-        }
-        if matches!(b, b'X' | b'x') {
-            flags |= 4;
-        }
-        table[i] = flags;
-        i += 1;
-    }
-    table
-}
-
 /// Final, display-ready summary for one file.
+#[derive(Default)]
 pub struct Summary {
     pub format: &'static str,
     pub seq_type: String,
@@ -335,24 +289,8 @@ impl Summary {
     pub fn empty(format: &'static str, nx_values: &[f64]) -> Self {
         Self {
             format,
-            seq_type: String::new(),
-            num_seqs: 0,
-            sum_len: 0,
-            min_len: 0,
-            avg_len: 0.0,
-            max_len: 0,
-            q1: 0.0,
-            q2: 0.0,
-            q3: 0.0,
-            sum_gap: 0,
-            n50: 0,
-            l50: 0,
-            q20: 0.0,
-            q30: 0.0,
-            avg_qual: 0.0,
-            gc: 0.0,
-            sum_n: 0,
             nx: nx_values.iter().map(|&x| (x, 0)).collect(),
+            ..Self::default()
         }
     }
 
@@ -373,6 +311,7 @@ impl Summary {
         }
 
         let alphabet = st.alphabet.unwrap_or(Alphabet::Unlimit);
+        let nucleotide = alphabet.is_nucleotide();
         let seq_type = alphabet.label().to_string();
 
         let num_seqs = st.count;
@@ -388,39 +327,8 @@ impl Summary {
             .map(|&x| (x, nx_value(&st.lengths, sum_len, x)))
             .collect();
 
-        let (q20, q30, avg_qual, gc) = if sum_len == 0 {
-            (0.0, 0.0, 0.0, 0.0)
-        } else {
-            let q20_count: u64 = st.qual_hist[20..].iter().sum();
-            let q30_count: u64 = st.qual_hist[30..].iter().sum();
-            let err_sum: f64 = st
-                .qual_hist
-                .iter()
-                .enumerate()
-                .map(|(q, &count)| count as f64 * 10f64.powf(-(q as f64) / 10.0))
-                .sum();
-
-            let q20 = round_half_away(q20_count as f64 / sum_len as f64 * 100.0, 2);
-            let q30 = round_half_away(q30_count as f64 / sum_len as f64 * 100.0, 2);
-            let avg_qual = if err_sum == 0.0 {
-                0.0
-            } else {
-                round_half_away(-10.0 * (err_sum / sum_len as f64).log10(), 2)
-            };
-            // seqkit only reports GC content for nucleotide alphabets.
-            let gc = if alphabet.is_nucleotide() {
-                round_half_away(st.gc as f64 / sum_len as f64 * 100.0, 2)
-            } else {
-                0.0
-            };
-            (q20, q30, avg_qual, gc)
-        };
-
-        let sum_n = if alphabet.is_nucleotide() {
-            st.n_nuc
-        } else {
-            st.n_prot
-        };
+        let (q20, q30, avg_qual, gc) = quality_metrics(&st.qual_hist, sum_len, st.gc, nucleotide);
+        let sum_n = if nucleotide { st.n_nuc } else { st.n_prot };
 
         Self {
             format,
@@ -444,6 +352,36 @@ impl Summary {
             nx,
         }
     }
+}
+
+fn quality_metrics(
+    hist: &[u64; PHRED_MAX],
+    total: u64,
+    gc_count: u64,
+    nucleotide: bool,
+) -> (f64, f64, f64, f64) {
+    if total == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    let pct = |n: u64| round_half_away(n as f64 / total as f64 * 100.0, 2);
+    let err_sum: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(q, &count)| count as f64 * 10f64.powf(-(q as f64) / 10.0))
+        .sum();
+    let avg_qual = if err_sum == 0.0 {
+        0.0
+    } else {
+        round_half_away(-10.0 * (err_sum / total as f64).log10(), 2)
+    };
+
+    (
+        pct(hist[20..].iter().sum()),
+        pct(hist[30..].iter().sum()),
+        avg_qual,
+        if nucleotide { pct(gc_count) } else { 0.0 },
+    )
 }
 
 /// Round half away from zero (matches Go's `math.Round`).
@@ -472,51 +410,47 @@ fn median(sorted: &[u32]) -> f64 {
 /// an even number the two halves are split exactly in the middle.
 pub fn quartiles(sorted: &[u32]) -> (f64, f64, f64) {
     let n = sorted.len();
-    if n == 0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let lower_end = n.div_ceil(2);
-    let upper_start = n / 2;
     (
-        median(&sorted[..lower_end]),
+        median(&sorted[..n.div_ceil(2)]),
         median(sorted),
-        median(&sorted[upper_start..]),
+        median(&sorted[n / 2..]),
     )
 }
 
 /// N50 and L50 (number of records needed to reach the N50 threshold).
 pub fn n50_and_l50(sorted: &[u32], sum_len: u64) -> (u64, u64) {
-    if sorted.is_empty() || sum_len == 0 {
+    if sum_len == 0 {
         return (0, 0);
     }
 
     let mut cum = 0u64;
-    for (i, &len) in sorted.iter().rev().enumerate() {
-        cum += len as u64;
-        if cum.saturating_mul(2) >= sum_len {
-            return (len as u64, (i + 1) as u64);
-        }
-    }
-
-    (0, 0)
+    sorted
+        .iter()
+        .rev()
+        .enumerate()
+        .find_map(|(i, &len)| {
+            cum += len as u64;
+            (cum.saturating_mul(2) >= sum_len).then_some((len as u64, i as u64 + 1))
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Nx value (x in [0, 100]).
 pub fn nx_value(sorted: &[u32], sum_len: u64, x: f64) -> u64 {
-    if sorted.is_empty() || sum_len == 0 {
+    if sum_len == 0 {
         return 0;
     }
 
     let boundary = sum_len as f64 * x / 100.0;
     let mut cum = 0.0f64;
-    for &len in sorted.iter().rev() {
-        cum += len as f64;
-        if cum >= boundary {
-            return len as u64;
-        }
-    }
-
-    0
+    sorted
+        .iter()
+        .rev()
+        .find_map(|&len| {
+            cum += len as f64;
+            (cum >= boundary).then_some(len as u64)
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

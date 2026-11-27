@@ -19,6 +19,8 @@ use crate::parser::{Config, StreamConfig, process_path};
 use crate::stats::{StatOptions, Summary};
 use crate::util::is_broken_pipe;
 
+type Output = Box<dyn Write + Send>;
+
 /// Fast FASTA/FASTQ toolkit.
 ///
 /// `fast stats` prints summary statistics (compatible with `seqkit stats`);
@@ -253,11 +255,7 @@ fn run_stats(args: StatsArgs, stream: &StreamConfig) -> ExitCode {
         stream: stream.clone(),
     };
 
-    let files: Vec<String> = if args.files.is_empty() {
-        vec!["-".to_string()]
-    } else {
-        args.files.clone()
-    };
+    let files = input_files(&args.files);
 
     // Bound the number of files processed at once so that file-level
     // parallelism cannot blow up memory.  Each input keeps at most three
@@ -324,74 +322,25 @@ fn run_fa2fq(args: Fa2fqArgs, stream: &StreamConfig) -> ExitCode {
     };
 
     let files = input_files(&args.files);
-    let mut out = match open_output(args.out_file.as_deref()) {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("fast fa2fq: {e:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut failed = false;
-    for path in &files {
-        match convert::fa2fq(path, qual, stream, &mut *out) {
-            Ok(()) => {}
-            Err(e) if is_broken_pipe(&e) => return finish_output(out, false),
-            Err(e) => {
-                failed = true;
-                eprintln!("fast fa2fq: {path}: {e:#}");
-            }
-        }
-    }
-
-    finish_output(out, failed)
+    run_conversion("fa2fq", &files, args.out_file.as_deref(), |path, out| {
+        convert::fa2fq(path, qual, stream, out)
+    })
 }
 
 fn run_fq2fa(args: Fq2faArgs, stream: &StreamConfig) -> ExitCode {
     let files = input_files(&args.files);
-    let mut out = match open_output(args.out_file.as_deref()) {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("fast fq2fa: {e:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let mut failed = false;
-    for path in &files {
-        match convert::fq2fa(path, stream, &mut *out) {
-            Ok(()) => {}
-            Err(e) if is_broken_pipe(&e) => return finish_output(out, false),
-            Err(e) => {
-                failed = true;
-                eprintln!("fast fq2fa: {path}: {e:#}");
-            }
-        }
-    }
-
-    finish_output(out, failed)
+    run_conversion("fq2fa", &files, args.out_file.as_deref(), |path, out| {
+        convert::fq2fa(path, stream, out)
+    })
 }
 
 fn run_merge(args: MergeArgs, stream: &StreamConfig) -> ExitCode {
     let files = input_files(&args.files);
     let gzip_output = args.out_file.as_deref().is_some_and(is_gzip_output_path);
     let temp_root = merge_temp_root(args.out_file.as_deref());
-    let mut out = match open_output(args.out_file.as_deref()) {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("fast merge: {e:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match merge::run(&files, stream, &mut *out, gzip_output, &temp_root) {
-        Ok(failed) => finish_output(out, failed),
-        Err(e) if is_broken_pipe(&e) => finish_output(out, false),
-        Err(e) => {
-            eprintln!("fast merge: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
+    run_with_output("merge", args.out_file.as_deref(), |out| {
+        merge::run(&files, stream, out, gzip_output, &temp_root)
+    })
 }
 
 fn is_gzip_output_path(path: &str) -> bool {
@@ -422,22 +371,9 @@ fn run_head(args: HeadArgs, stream: &StreamConfig) -> ExitCode {
     // For a small -n, do not read a full 16 MiB block before stopping.
     let head_stream = stream.with_block_size(head_block_size(stream.block_size, args.num));
 
-    let mut out = match open_output(args.out_file.as_deref()) {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("fast head: {e:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match head::run(&files, args.num, &head_stream, &mut *out) {
-        Ok(failed) => finish_output(out, failed),
-        Err(e) if is_broken_pipe(&e) => finish_output(out, false),
-        Err(e) => {
-            eprintln!("fast head: {e:#}");
-            ExitCode::FAILURE
-        }
-    }
+    run_with_output("head", args.out_file.as_deref(), |out| {
+        head::run(&files, args.num, &head_stream, out)
+    })
 }
 
 fn run_sample(args: SampleArgs, stream: &StreamConfig) -> ExitCode {
@@ -447,22 +383,20 @@ fn run_sample(args: SampleArgs, stream: &StreamConfig) -> ExitCode {
     }
 
     let files = input_files(&args.files);
-    let mut out = match open_output(args.out_file.as_deref()) {
-        Ok(out) => out,
+    run_with_output("sample", args.out_file.as_deref(), |out| match sample::run(
+        &files,
+        args.proportion,
+        args.seed,
+        stream,
+        out,
+    ) {
+        Ok(()) => Ok(false),
+        Err(e) if is_broken_pipe(&e) => Err(e),
         Err(e) => {
             eprintln!("fast sample: {e:#}");
-            return ExitCode::FAILURE;
+            Ok(true)
         }
-    };
-
-    match sample::run(&files, args.proportion, args.seed, stream, &mut *out) {
-        Ok(()) => finish_output(out, false),
-        Err(e) if is_broken_pipe(&e) => finish_output(out, false),
-        Err(e) => {
-            eprintln!("fast sample: {e:#}");
-            finish_output(out, true)
-        }
-    }
+    })
 }
 
 fn head_block_size(configured: usize, num: u64) -> usize {
@@ -483,7 +417,52 @@ fn input_files(files: &[String]) -> Vec<String> {
     }
 }
 
-fn open_output(path: Option<&str>) -> anyhow::Result<Box<dyn Write + Send>> {
+fn run_with_output(
+    command: &str,
+    out_file: Option<&str>,
+    run: impl FnOnce(&mut (dyn Write + Send)) -> anyhow::Result<bool>,
+) -> ExitCode {
+    let mut out = match open_output(out_file) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("fast {command}: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match run(&mut *out) {
+        Ok(failed) => finish_output(out, failed),
+        Err(e) if is_broken_pipe(&e) => finish_output(out, false),
+        Err(e) => {
+            eprintln!("fast {command}: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_conversion(
+    command: &str,
+    files: &[String],
+    out_file: Option<&str>,
+    mut convert: impl FnMut(&str, &mut (dyn Write + Send)) -> anyhow::Result<()>,
+) -> ExitCode {
+    run_with_output(command, out_file, |out| {
+        let mut failed = false;
+        for path in files {
+            match convert(path, out) {
+                Ok(()) => {}
+                Err(e) if is_broken_pipe(&e) => return Err(e),
+                Err(e) => {
+                    failed = true;
+                    eprintln!("fast {command}: {path}: {e:#}");
+                }
+            }
+        }
+        Ok(failed)
+    })
+}
+
+fn open_output(path: Option<&str>) -> anyhow::Result<Output> {
     match path {
         Some(path) if path != "-" => {
             let file =
@@ -494,7 +473,7 @@ fn open_output(path: Option<&str>) -> anyhow::Result<Box<dyn Write + Send>> {
     }
 }
 
-fn finish_output(mut out: Box<dyn Write + Send>, failed: bool) -> ExitCode {
+fn finish_output(mut out: Output, failed: bool) -> ExitCode {
     match out.flush() {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return ExitCode::SUCCESS,
