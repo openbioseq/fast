@@ -3,6 +3,7 @@ mod head;
 mod merge;
 mod parser;
 mod sample;
+mod split;
 mod stats;
 mod util;
 
@@ -24,8 +25,8 @@ type Output = Box<dyn Write + Send>;
 /// Fast FASTA/FASTQ toolkit.
 ///
 /// `fast stats` prints summary statistics (compatible with `seqkit stats`);
-/// `fast head`, `fast sample`, `fast fa2fq`, `fast fq2fa` and `fast merge`
-/// provide fast record-level operations.
+/// `fast head`, `fast split`, `fast sample`, `fast fa2fq`, `fast fq2fa` and
+/// `fast merge` provide fast record-level operations.
 #[derive(Parser, Debug)]
 #[command(name = "fast", version, about)]
 struct Cli {
@@ -120,6 +121,9 @@ enum Command {
 
     /// Randomly sample a proportion of records
     Sample(SampleArgs),
+
+    /// Split inputs by record count or number of output parts
+    Split(SplitArgs),
 }
 
 #[derive(Args, Debug)]
@@ -199,6 +203,47 @@ struct SampleArgs {
     files: Vec<String>,
 }
 
+#[derive(Args, Debug)]
+struct SplitArgs {
+    /// Records per output file (e.g. 20000, 200K, 200,000)
+    #[arg(
+        short = 'n',
+        long = "num",
+        value_name = "N",
+        value_parser = parse_record_count,
+        conflicts_with = "parts"
+    )]
+    num: Option<u64>,
+
+    /// Split each input into this many files, as evenly as possible
+    #[arg(
+        short = 'p',
+        long = "parts",
+        value_name = "N",
+        value_parser = parse_record_count,
+        conflicts_with = "num"
+    )]
+    parts: Option<u64>,
+
+    /// Output directory
+    #[arg(
+        short = 'O',
+        long = "out-dir",
+        visible_alias = "output-dir",
+        value_name = "DIR",
+        default_value = "."
+    )]
+    out_dir: PathBuf,
+
+    /// Output filename prefix (default: input file stem)
+    #[arg(short = 'P', long, value_name = "PREFIX")]
+    prefix: Option<String>,
+
+    /// Input FASTA/FASTQ files (plain or gzip; "-" for stdin)
+    #[arg(value_name = "FILE")]
+    files: Vec<String>,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -226,6 +271,7 @@ fn main() -> ExitCode {
         Command::Merge(args) => run_merge(args, &stream),
         Command::Head(args) => run_head(args, &stream),
         Command::Sample(args) => run_sample(args, &stream),
+        Command::Split(args) => run_split(args, &stream),
     }
 }
 
@@ -399,6 +445,33 @@ fn run_sample(args: SampleArgs, stream: &StreamConfig) -> ExitCode {
     })
 }
 
+fn run_split(args: SplitArgs, stream: &StreamConfig) -> ExitCode {
+    let files = input_files(&args.files);
+    if args.prefix.is_some() && files.len() > 1 {
+        eprintln!("fast split: --prefix can only be used with a single input file");
+        return ExitCode::FAILURE;
+    }
+
+    let mode = match (args.num, args.parts) {
+        (Some(num), None) => split::Mode::ByRecords(num),
+        (None, Some(parts)) => split::Mode::ByParts(parts),
+        (None, None) => {
+            eprintln!("fast split: one of --num or --parts is required");
+            return ExitCode::FAILURE;
+        }
+        (Some(_), Some(_)) => unreachable!("clap rejects conflicting options"),
+    };
+
+    match split::run(&files, mode, &args.out_dir, args.prefix.as_deref(), stream) {
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("fast split: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn head_block_size(configured: usize, num: u64) -> usize {
     // A rough upper bound of 1 KiB per record keeps small `-n` values from
     // reading a full block.  The 1 MiB floor avoids tiny reads when a single
@@ -545,6 +618,40 @@ fn parse_size(s: &str) -> Result<usize, String> {
     }
 
     Ok(bytes)
+}
+
+/// Parse a record count, accepting decimal units and thousands separators:
+/// `20000`, `200K`, and `200,000` all mean 200,000 records.
+fn parse_record_count(s: &str) -> Result<u64, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("record count cannot be empty".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, multiplier) = match lower.as_bytes().last().copied() {
+        Some(b'k') => (&lower[..lower.len() - 1], 1_000u64),
+        Some(b'm') => (&lower[..lower.len() - 1], 1_000_000u64),
+        Some(b'g') => (&lower[..lower.len() - 1], 1_000_000_000u64),
+        Some(b't') => (&lower[..lower.len() - 1], 1_000_000_000_000u64),
+        _ => (lower.as_str(), 1u64),
+    };
+
+    let digits = digits.replace(',', "");
+    if digits.is_empty() {
+        return Err(format!("invalid record count: {s:?}"));
+    }
+
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid record count: {s:?}"))?;
+    let count = value
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("record count is too large: {s:?}"))?;
+    if count == 0 {
+        return Err("record count must be at least 1".to_string());
+    }
+    Ok(count)
 }
 
 fn display_name(path: &str, basename: bool) -> String {
@@ -735,6 +842,22 @@ fn headers(cli: &StatsArgs) -> Vec<String> {
     }
 
     headers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_record_count;
+
+    #[test]
+    fn parses_record_counts_with_units_and_separators() {
+        assert_eq!(parse_record_count("20000").unwrap(), 20_000);
+        assert_eq!(parse_record_count("200K").unwrap(), 200_000);
+        assert_eq!(parse_record_count("200k").unwrap(), 200_000);
+        assert_eq!(parse_record_count("200,000").unwrap(), 200_000);
+        assert_eq!(parse_record_count("2M").unwrap(), 2_000_000);
+        assert!(parse_record_count("0").is_err());
+        assert!(parse_record_count("12X").is_err());
+    }
 }
 
 fn print_table(cli: &StatsArgs, rows: &[Vec<String>]) {

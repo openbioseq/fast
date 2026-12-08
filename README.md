@@ -1,7 +1,7 @@
 # fast
 
 用 Rust 实现的极速 FASTA/FASTQ 工具箱，提供 `stats`、`fa2fq`、`fq2fa`、
-`merge`、`head`、`sample` 六个子命令。所有子命令共享同一套
+`merge`、`head`、`sample`、`split` 七个子命令。所有子命令共享同一套
 **分块流式读取 + 记录边界对齐的并行处理**：默认每块 16 MiB，内存占用与文件大小
 基本无关，同时充分利用多核 CPU。`fast` 后面必须跟子命令。
 
@@ -16,12 +16,14 @@
 
 ## 特性
 
-- 子命令：`stats`（统计，兼容 `seqkit stats`）、`fa2fq`、`fq2fa`、`merge`、`head`、`sample`
+- 子命令：`stats`（统计，兼容 `seqkit stats`）、`fa2fq`、`fq2fa`、`merge`、`head`、`sample`、`split`
 - 统计：序列数、总长度、最小/平均/最大长度、N50、N50_num、Q1/Q2/Q3、N10/N30/...、GC%、gap 数、N 数
 - FASTQ 额外统计：Q20(%)、Q30(%)、AvgQual（与 seqkit 相同的误差率平均算法）
 - 转换与截取按原始字节处理：`memchr` 定位行边界、整行批量拷贝、按记录边界分块并行，不经过通用记录对象
 - `head` 找到第 N 条记录的结束位置后直接拷贝原始字节，可提前停止读取
 - `sample` 按记录名 hash 确定性下采样，同 seed 结果与线程数无关，并保持输入顺序
+- `split` 支持按每条文件的记录数（`-n/--num`）或输出份数（`-p/--parts`）切分；
+  记录边界和分片写入并行执行，单条 FASTA/FASTQ 记录不会跨输出文件
 - 支持 `.fa/.fasta/.fq/.fastq`、gzip/BGZF 压缩文件、stdin
 - 项目源码无 `unsafe`，也不直接依赖 `libc`；依赖树中的底层 crate 可能间接使用 `libc`
 - 支持多行（wrapped）FASTQ：序列和/或质量行按任意宽度折行时仍能正确识别记录边界，
@@ -116,6 +118,15 @@ fast head -n 20 -o first20.fa assembly.fa
 # 随机下采样 10%（两遍扫描，输出条数精确为 round(N * 0.1)）
 fast sample -s 0.1 --seed 42 reads.fq.gz > subsample.fq
 fast sample -s 0.25 -o sub.fa assembly.fa
+
+# 每 200K 条记录一个文件（也支持 20000、200,000）
+fast split -n 200K reads.fq.gz
+
+# 尽量均分为 3 份；100 条记录会分成 33、33、34 条
+fast split -p 3 assembly.fa
+
+# 指定输出目录和文件名前缀
+fast split -n 200,000 -O parts -P chunk reads.fq.gz
 ```
 
 ### 全局选项
@@ -132,6 +143,7 @@ Commands:
   merge  Merge (concatenate) FASTA/FASTQ files in input order
   head   Print the first N records in total
   sample Randomly sample a proportion of records
+  split  Split inputs by record count or number of output parts
 
 Options:
   -t, --threads <N>          Number of threads (default: all logical CPUs)
@@ -220,6 +232,29 @@ Usage: fast head [OPTIONS] [FILE]...
 ```
 
 `-n` 跨所有输入文件生效（与 `seqkit head` 一致），记录内容保持原始 FASTA/FASTQ 字节。
+
+### `fast split` 选项
+
+```text
+Usage: fast split [OPTIONS] [FILE]...
+
+  -n, --num <N>         Records per output file (e.g. 20000, 200K, 200,000)
+  -p, --parts <N>       Split each input into this many files, as evenly as possible
+  -O, --out-dir <DIR>   Output directory [default: .]
+  -P, --prefix <PREFIX> Output filename prefix (default: input file stem)
+```
+
+`-n/--num` 与 `-p/--parts` 必须二选一。记录数支持纯数字、大小写不敏感的
+`K/M/G/T` 单位以及逗号分隔，例如 `20000`、`200K`、`200,000` 都表示 200,000 条。
+
+默认输出名为 `{前缀}.part_001.fq`、`{前缀}.part_002.fq`（FASTA 使用 `.fa` 等原
+扩展名）。gzip 输入保留 gzip 输出，例如 `a.fq.gz` 生成 `a.part_001.fq.gz`。
+输出目录不存在时会自动创建。
+
+按份数切分时会先并行计数，再尽量均分；余数分配给最后几个文件。例如 100 条记录切
+3 份为 33、33、34。若请求份数超过记录条数，则实际份数等于记录条数，不创建空文件；
+只有 1 条记录时只生成 1 个文件。每条 FASTA/FASTQ 记录始终完整写入某个输出文件，
+不会跨文件拆分。按份数切分需要可回退读取的文件；stdin 请使用 `-n/--num`。
 
 ### `fast sample` 选项
 

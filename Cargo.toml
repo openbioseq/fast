@@ -2,7 +2,7 @@
 name = "fast"
 version = "0.1.0"
 edition = "2024"
-description = "Fast FASTA/FASTQ toolkit: stats, fa2fq, fq2fa, merge, head and sample"
+description = "Fast FASTA/FASTQ toolkit: stats, fa2fq, fq2fa, merge, head, sample and split"
 license = "MIT"
 
 [dependencies]

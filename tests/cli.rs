@@ -602,3 +602,215 @@ fn sample_rejects_an_invalid_proportion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn split_writes_fasta_parts_by_record_count() {
+    let dir = tempdir("split-fasta");
+    let body = fasta_records(5);
+    fs::write(dir.join("a.fa"), &body).unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-n", "2", "a.fa"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+
+    let part1 = fs::read_to_string(dir.join("a.part_001.fa")).unwrap();
+    let part2 = fs::read_to_string(dir.join("a.part_002.fa")).unwrap();
+    let part3 = fs::read_to_string(dir.join("a.part_003.fa")).unwrap();
+    assert_eq!(
+        part1.lines().filter(|line| line.starts_with('>')).count(),
+        2
+    );
+    assert_eq!(
+        part2.lines().filter(|line| line.starts_with('>')).count(),
+        2
+    );
+    assert_eq!(
+        part3.lines().filter(|line| line.starts_with('>')).count(),
+        1
+    );
+    assert_eq!(format!("{part1}{part2}{part3}"), body);
+    assert!(!dir.join("a.part_004.fa").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_by_parts_distributes_records_without_splitting_records() {
+    let dir = tempdir("split-parts");
+    let body = fasta_records(100);
+    fs::write(dir.join("a.fa"), &body).unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-p", "3", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let counts: Vec<usize> = (1..=3)
+        .map(|part| {
+            let text = fs::read_to_string(dir.join(format!("a.part_{part:03}.fa"))).unwrap();
+            text.lines().filter(|line| line.starts_with('>')).count()
+        })
+        .collect();
+    assert_eq!(counts, [33, 33, 34]);
+    assert!(!dir.join("a.part_004.fa").exists());
+
+    let one = fasta_records(1);
+    fs::write(dir.join("one.fa"), &one).unwrap();
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-p", "3", "one.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.join("one.part_001.fa")).unwrap(),
+        one
+    );
+    assert!(!dir.join("one.part_002.fa").exists());
+    assert!(!dir.join("one.part_003.fa").exists());
+
+    let two = fasta_records(2);
+    fs::write(dir.join("two.fa"), &two).unwrap();
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-p", "3", "two.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(dir.join("two.part_001.fa")).unwrap()
+            + &fs::read_to_string(dir.join("two.part_002.fa")).unwrap(),
+        two
+    );
+    assert!(!dir.join("two.part_003.fa").exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_is_thread_independent_and_supports_output_options() {
+    let dir = tempdir("split-threads");
+    let body = fasta_records(1001);
+    fs::write(dir.join("a.fa"), &body).unwrap();
+
+    let one = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "split", "-n", "1,000", "-t", "1", "-O", "one", "-P", "part", "a.fa",
+        ])
+        .output()
+        .unwrap();
+    let four = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-n", "1k", "-t", "4", "-O", "four", "a.fa"])
+        .output()
+        .unwrap();
+
+    assert!(one.status.success());
+    assert!(four.status.success());
+    let one_body = fs::read_to_string(dir.join("one/part.part_001.fa")).unwrap()
+        + &fs::read_to_string(dir.join("one/part.part_002.fa")).unwrap();
+    let four_body = fs::read_to_string(dir.join("four/a.part_001.fa")).unwrap()
+        + &fs::read_to_string(dir.join("four/a.part_002.fa")).unwrap();
+    assert_eq!(one_body, body);
+    assert_eq!(four_body, body);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_preserves_gzip_and_wrapped_fastq_records() {
+    let dir = tempdir("split-gzip-fastq");
+    let body = wrapped_fastq();
+
+    let file = fs::File::create(dir.join("a.fq.gz")).unwrap();
+    let mut encoder = GzEncoder::new(file, Compression::fast());
+    encoder.write_all(body.as_bytes()).unwrap();
+    encoder.finish().unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-n", "2", "a.fq.gz"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let mut actual = String::new();
+    for part in ["a.part_001.fq.gz", "a.part_002.fq.gz"] {
+        let file = fs::File::open(dir.join(part)).unwrap();
+        let mut decoder = MultiGzDecoder::new(file);
+        decoder.read_to_string(&mut actual).unwrap();
+    }
+    assert_eq!(actual, body);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_reads_stdin_and_rejects_invalid_counts() {
+    let dir = tempdir("split-stdin");
+    let body = fasta_records(5);
+
+    let mut child = Command::new(bin())
+        .current_dir(&dir)
+        .args(["split", "-n", "2", "-O", "out", "-P", "stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+
+    let part1 = fs::read_to_string(dir.join("out/stdin.part_001.fa")).unwrap();
+    let part2 = fs::read_to_string(dir.join("out/stdin.part_002.fa")).unwrap();
+    let part3 = fs::read_to_string(dir.join("out/stdin.part_003.fa")).unwrap();
+    assert_eq!(format!("{part1}{part2}{part3}"), body);
+
+    for count in ["0", "12X", "-1", "abc"] {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .args(["split", "-n", count])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "count {count:?} should fail");
+    }
+
+    for args in [
+        vec!["split"],
+        vec!["split", "-p", "0"],
+        vec!["split", "--by-size", "2"],
+    ] {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
