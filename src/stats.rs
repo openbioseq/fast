@@ -283,6 +283,8 @@ pub struct Summary {
     pub gc: f64,
     pub sum_n: u64,
     pub nx: Vec<(f64, u64)>,
+    /// Sorted run-length encoding of every read length: `(length, count)`.
+    pub length_counts: Vec<(u32, u64)>,
 }
 
 impl Summary {
@@ -326,6 +328,7 @@ impl Summary {
             .iter()
             .map(|&x| (x, nx_value(&st.lengths, sum_len, x)))
             .collect();
+        let length_counts = run_length_encode(&st.lengths);
 
         let (q20, q30, avg_qual, gc) = quality_metrics(&st.qual_hist, sum_len, st.gc, nucleotide);
         let sum_n = if nucleotide { st.n_nuc } else { st.n_prot };
@@ -350,8 +353,20 @@ impl Summary {
             gc,
             sum_n,
             nx,
+            length_counts,
         }
     }
+}
+
+fn run_length_encode(sorted: &[u32]) -> Vec<(u32, u64)> {
+    let mut counts: Vec<(u32, u64)> = Vec::new();
+    for &len in sorted {
+        match counts.last_mut() {
+            Some((last, count)) if *last == len => *count += 1,
+            _ => counts.push((len, 1)),
+        }
+    }
+    counts
 }
 
 fn quality_metrics(
@@ -484,5 +499,14 @@ mod tests {
         assert_eq!(guess_alphabet(b"acgtacgt"), Alphabet::Dna);
         assert_eq!(guess_alphabet(b"ACGT*ACGT"), Alphabet::Protein);
         assert_eq!(guess_alphabet(b""), Alphabet::Unlimit);
+    }
+
+    #[test]
+    fn run_length_encodes_sorted_lengths() {
+        assert_eq!(run_length_encode(&[]), vec![]);
+        assert_eq!(
+            run_length_encode(&[2, 10, 10, 10, 42]),
+            vec![(2, 1), (10, 3), (42, 1)]
+        );
     }
 }

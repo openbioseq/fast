@@ -1,12 +1,15 @@
 mod convert;
 mod head;
+mod hist;
 mod merge;
 mod parser;
+mod report;
 mod sample;
 mod split;
 mod stats;
 mod util;
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -17,6 +20,7 @@ use rayon::ThreadPoolBuilder;
 use unicode_width::UnicodeWidthStr;
 
 use crate::parser::{Config, StreamConfig, process_path};
+use crate::report::{FileReport, ReadLengths, StatsReport};
 use crate::stats::{StatOptions, Summary};
 use crate::util::is_broken_pipe;
 
@@ -25,6 +29,7 @@ type Output = Box<dyn Write + Send>;
 /// Fast FASTA/FASTQ toolkit.
 ///
 /// `fast stats` prints summary statistics (compatible with `seqkit stats`);
+/// `fast hist` plots read length distributions from the detailed JSON report;
 /// `fast head`, `fast split`, `fast sample`, `fast fa2fq`, `fast fq2fa` and
 /// `fast merge` provide fast record-level operations.
 #[derive(Parser, Debug)]
@@ -98,12 +103,60 @@ struct StatsArgs {
         default_value = "- ."
     )]
     gap_letters: String,
+
+    /// Write detailed JSON statistics to FILE (".gz"/".gzip" compresses; "-" for stdout)
+    #[arg(
+        short = 'o',
+        long = "json",
+        visible_alias = "out-json",
+        value_name = "FILE"
+    )]
+    json: Option<String>,
+
+    /// Gzip-compress JSON statistics output (automatic for .gz/.gzip suffixes)
+    #[arg(long, requires = "json")]
+    gzip: bool,
+}
+
+#[derive(Args, Debug)]
+struct HistArgs {
+    /// Length bin width in bases
+    #[arg(
+        short = 'b',
+        long = "bin-length",
+        visible_alias = "bin",
+        value_name = "LEN",
+        default_value_t = 10,
+        value_parser = parse_bin_length
+    )]
+    bin_length: u64,
+
+    /// Maximum read length to include in the histogram (default: unlimited)
+    #[arg(
+        short = 'm',
+        long = "max-length",
+        visible_aliases = ["max-len", "max"],
+        value_name = "LEN",
+        value_parser = parse_max_length
+    )]
+    max_length: Option<u64>,
+
+    /// Output SVG file (default: stdout; "-" for stdout)
+    #[arg(short = 'o', long = "out-file", value_name = "FILE")]
+    out_file: Option<String>,
+
+    /// Detailed JSON files from `fast stats -o` (plain or gzip; "-" for stdin)
+    #[arg(value_name = "FILE")]
+    files: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Print summary statistics
     Stats(StatsArgs),
+
+    /// Plot read length distribution from `stats` JSON as SVG
+    Hist(HistArgs),
 
     /// Convert FASTA to FASTQ
     #[command(name = "fa2fq")]
@@ -266,6 +319,7 @@ fn main() -> ExitCode {
 
     match cli.command {
         Command::Stats(stats) => run_stats(stats, &stream),
+        Command::Hist(hist) => run_hist(hist),
         Command::Fa2fq(args) => run_fa2fq(args, &stream),
         Command::Fq2fa(args) => run_fq2fa(args, &stream),
         Command::Merge(args) => run_merge(args, &stream),
@@ -349,13 +403,63 @@ fn run_stats(args: StatsArgs, stream: &StreamConfig) -> ExitCode {
         }
     }
 
-    print_table(&args, &rows);
+    let json_to_stdout = args.json.as_deref() == Some("-");
+    if !json_to_stdout {
+        print_table(&args, &rows);
+    }
+
+    if let Some(json_path) = args.json.as_deref() {
+        let report = build_report(&results, &args);
+        let gzip = args.gzip || is_gzip_output_path(json_path);
+        if let Err(e) = report::write_report(json_path, gzip, &report)
+            && !(json_path == "-" && is_broken_pipe(&e))
+        {
+            failed = true;
+            eprintln!("fast stats: {e:#}");
+        }
+    }
 
     if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn run_hist(args: HistArgs) -> ExitCode {
+    let files = input_files(&args.files);
+    let mut entries = Vec::new();
+    let mut failed = false;
+
+    for path in &files {
+        match report::read_report(path) {
+            Ok(report) => entries.extend(report.files),
+            Err(e) => {
+                failed = true;
+                eprintln!("fast hist: {path}: {e:#}");
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        if !failed {
+            eprintln!("fast hist: no file statistics found");
+        }
+        return ExitCode::FAILURE;
+    }
+
+    let svg = match hist::render_svg(&entries, args.bin_length, args.max_length) {
+        Ok(svg) => svg,
+        Err(e) => {
+            eprintln!("fast hist: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    run_with_output("hist", args.out_file.as_deref(), |out| {
+        out.write_all(svg.as_bytes())?;
+        Ok(failed)
+    })
 }
 
 fn run_fa2fq(args: Fa2fqArgs, stream: &StreamConfig) -> ExitCode {
@@ -654,6 +758,28 @@ fn parse_record_count(s: &str) -> Result<u64, String> {
     Ok(count)
 }
 
+fn parse_bin_length(s: &str) -> Result<u64, String> {
+    let value: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid bin length: {s:?}"))?;
+    if value == 0 {
+        return Err("bin length must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
+fn parse_max_length(s: &str) -> Result<u64, String> {
+    let value: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid max length: {s:?}"))?;
+    if value == 0 {
+        return Err("max length must be at least 1".to_string());
+    }
+    Ok(value)
+}
+
 fn display_name(path: &str, basename: bool) -> String {
     if !basename || path == "-" {
         return path.to_string();
@@ -707,6 +833,59 @@ fn build_row(file: &str, s: &Summary, cli: &StatsArgs) -> Vec<String> {
     }
 
     row
+}
+
+fn build_report(results: &[(String, anyhow::Result<Summary>)], args: &StatsArgs) -> StatsReport {
+    let files = results
+        .iter()
+        .filter_map(|(file, result)| {
+            result
+                .as_ref()
+                .ok()
+                .map(|summary| build_file_report(file, summary, args))
+        })
+        .collect();
+    StatsReport::new(files)
+}
+
+fn build_file_report(file: &str, summary: &Summary, args: &StatsArgs) -> FileReport {
+    let nx = summary
+        .nx
+        .iter()
+        .map(|&(x, value)| (nx_header(x), value))
+        .collect::<BTreeMap<_, _>>();
+    let read_lengths = ReadLengths {
+        encoding: report::READ_LENGTHS_ENCODING.to_string(),
+        values: summary
+            .length_counts
+            .iter()
+            .map(|&(len, count)| [len as u64, count])
+            .collect(),
+    };
+
+    FileReport {
+        file: file.to_string(),
+        format: summary.format.to_string(),
+        seq_type: summary.seq_type.clone(),
+        num_seqs: summary.num_seqs,
+        sum_len: summary.sum_len,
+        min_len: summary.min_len,
+        avg_len: summary.avg_len,
+        max_len: summary.max_len,
+        q1: summary.q1,
+        q2: summary.q2,
+        q3: summary.q3,
+        n50: summary.n50,
+        l50: summary.l50,
+        nx,
+        sum_gap: args.all.then_some(summary.sum_gap),
+        q20: args.all.then_some(summary.q20),
+        q30: args.all.then_some(summary.q30),
+        avg_qual: args.all.then_some(summary.avg_qual),
+        gc: args.all.then_some(summary.gc),
+        sum_n: args.all.then_some(summary.sum_n),
+        read_lengths,
+    }
 }
 
 fn push_int(row: &mut Vec<String>, value: u64, tabular: bool) {
@@ -846,7 +1025,7 @@ fn headers(cli: &StatsArgs) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_record_count;
+    use super::{parse_bin_length, parse_max_length, parse_record_count};
 
     #[test]
     fn parses_record_counts_with_units_and_separators() {
@@ -857,6 +1036,22 @@ mod tests {
         assert_eq!(parse_record_count("2M").unwrap(), 2_000_000);
         assert!(parse_record_count("0").is_err());
         assert!(parse_record_count("12X").is_err());
+    }
+
+    #[test]
+    fn parses_bin_lengths() {
+        assert_eq!(parse_bin_length("10").unwrap(), 10);
+        assert!(parse_bin_length("0").is_err());
+        assert!(parse_bin_length("-5").is_err());
+        assert!(parse_bin_length("abc").is_err());
+    }
+
+    #[test]
+    fn parses_max_lengths() {
+        assert_eq!(parse_max_length("300").unwrap(), 300);
+        assert!(parse_max_length("0").is_err());
+        assert!(parse_max_length("-5").is_err());
+        assert!(parse_max_length("abc").is_err());
     }
 }
 

@@ -814,3 +814,241 @@ fn split_reads_stdin_and_rejects_invalid_counts() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn histogram_fasta() -> &'static str {
+    ">r1\nAC\n>r2\nACGTACGTAC\n>r3\nACGTACGTAC\n>r4\nACGT\n>r5\nACGTACGTACGTACGTACGT\n"
+}
+
+#[test]
+fn stats_writes_detailed_json_and_gzip_reports() {
+    let dir = tempdir("stats-json");
+    fs::write(dir.join("a.fa"), histogram_fasta()).unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-a", "-N", "50,90", "-o", "stats.json", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("a.fa"));
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("stats.json")).unwrap()).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    let file = &report["files"][0];
+    assert_eq!(file["file"], "a.fa");
+    assert_eq!(file["format"], "FASTA");
+    assert_eq!(file["type"], "DNA");
+    assert_eq!(file["num_seqs"], 5);
+    assert_eq!(file["sum_len"], 46);
+    assert_eq!(file["min_len"], 2);
+    assert_eq!(file["max_len"], 20);
+    assert_eq!(file["q1"], 4.0);
+    assert_eq!(file["q2"], 10.0);
+    assert_eq!(file["q3"], 10.0);
+    assert_eq!(file["n50"], 10);
+    assert_eq!(file["l50"], 2);
+    assert_eq!(file["nx"]["N50"], 10);
+    assert_eq!(file["nx"]["N90"], 4);
+    assert_eq!(file["gc"], 50.0);
+    assert_eq!(file["read_lengths"]["encoding"], "sorted_rle");
+    assert_eq!(
+        file["read_lengths"]["values"],
+        serde_json::json!([[2, 1], [4, 1], [10, 2], [20, 1]])
+    );
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "--json", "stats.json.gz", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("a.fa"));
+
+    let mut decoder = MultiGzDecoder::new(fs::File::open(dir.join("stats.json.gz")).unwrap());
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).unwrap();
+    let compressed: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let compressed_file = &compressed["files"][0];
+    assert_eq!(compressed_file["num_seqs"], 5);
+    assert!(compressed_file.get("gc").is_none());
+    assert_eq!(
+        compressed_file["read_lengths"]["values"],
+        serde_json::json!([[2, 1], [4, 1], [10, 2], [20, 1]])
+    );
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "forced.json", "--gzip", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let bytes = fs::read(dir.join("forced.json")).unwrap();
+    assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stats_can_write_json_to_stdout_without_the_table() {
+    let dir = tempdir("stats-json-stdout");
+    fs::write(dir.join("a.fa"), histogram_fasta()).unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "-", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["files"][0]["num_seqs"], 5);
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "-", "--gzip", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut decoder = MultiGzDecoder::new(&out.stdout[..]);
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(report["files"][0]["sum_len"], 46);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hist_plots_compressed_stats_json_as_svg() {
+    let dir = tempdir("hist-svg");
+    fs::write(dir.join("a.fa"), histogram_fasta()).unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "stats.json.gz", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "stats.json.gz"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let svg = String::from_utf8(out.stdout).unwrap();
+    assert!(svg.starts_with("<?xml"));
+    assert!(svg.contains("<svg "));
+    assert!(svg.contains("bin = 10 bp"));
+    assert!(svg.contains("Read length (bp)"));
+    assert_eq!(svg.matches("fill-opacity=\"0.88\"").count(), 3);
+    assert_eq!(svg.matches("height=\"145.00\"").count(), 1);
+    assert_eq!(svg.matches("height=\"290.00\"").count(), 2);
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "100", "-o", "hist.svg", "stats.json.gz"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    let wide = fs::read_to_string(dir.join("hist.svg")).unwrap();
+    assert_eq!(wide.matches("fill-opacity=\"0.88\"").count(), 1);
+
+    let capped = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "-m", "10", "stats.json.gz"])
+        .output()
+        .unwrap();
+    assert!(capped.status.success());
+    let capped_svg = String::from_utf8(capped.stdout).unwrap();
+    assert_eq!(capped_svg.matches("fill-opacity=\"0.88\"").count(), 2);
+    assert!(capped_svg.contains("max length = 10 bp"));
+    assert!(capped_svg.contains("shown = 4/5 reads"));
+
+    let all_capped = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "--max-length", "1", "stats.json.gz"])
+        .output()
+        .unwrap();
+    assert!(all_capped.status.success());
+    let empty_svg = String::from_utf8(all_capped.stdout).unwrap();
+    assert!(empty_svg.contains("No reads"));
+    assert!(empty_svg.contains("shown = 0/5 reads"));
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "stats.json", "a.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let plain = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert_eq!(String::from_utf8(plain.stdout).unwrap(), svg);
+
+    let mut child = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&fs::read(dir.join("stats.json")).unwrap())
+        .unwrap();
+    let from_stdin = child.wait_with_output().unwrap();
+    assert!(from_stdin.status.success());
+    assert_eq!(String::from_utf8(from_stdin.stdout).unwrap(), svg);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hist_plots_one_panel_per_input_file_and_rejects_bad_arguments() {
+    let dir = tempdir("hist-multi");
+    fs::write(dir.join("a.fa"), ">a\nACGT\n").unwrap();
+    fs::write(dir.join("b.fa"), ">b\nACGTACGTAC\n").unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "stats.json", "a.fa", "b.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "4", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let svg = String::from_utf8(out.stdout).unwrap();
+    assert!(svg.contains("Length distribution: a.fa"));
+    assert!(svg.contains("Length distribution: b.fa"));
+    assert_eq!(svg.matches("<svg ").count(), 1);
+
+    for args in [
+        vec!["hist", "-b", "0", "stats.json"],
+        vec!["hist", "-b", "abc", "stats.json"],
+        vec!["hist", "-b", "4", "--max-length", "0", "stats.json"],
+        vec!["hist", "-b", "4", "--max-length", "abc", "stats.json"],
+        vec!["hist", "-b", "10", "missing.json"],
+    ] {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

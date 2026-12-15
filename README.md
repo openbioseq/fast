@@ -1,7 +1,7 @@
 # fast
 
-用 Rust 实现的极速 FASTA/FASTQ 工具箱，提供 `stats`、`fa2fq`、`fq2fa`、
-`merge`、`head`、`sample`、`split` 七个子命令。所有子命令共享同一套
+用 Rust 实现的极速 FASTA/FASTQ 工具箱，提供 `stats`、`hist`、`fa2fq`、`fq2fa`、
+`merge`、`head`、`sample`、`split` 八个子命令。所有子命令共享同一套
 **分块流式读取 + 记录边界对齐的并行处理**：默认每块 16 MiB，内存占用与文件大小
 基本无关，同时充分利用多核 CPU。`fast` 后面必须跟子命令。
 
@@ -16,8 +16,10 @@
 
 ## 特性
 
-- 子命令：`stats`（统计，兼容 `seqkit stats`）、`fa2fq`、`fq2fa`、`merge`、`head`、`sample`、`split`
+- 子命令：`stats`（统计，兼容 `seqkit stats`）、`hist`（长度分布直方图）、`fa2fq`、`fq2fa`、`merge`、`head`、`sample`、`split`
 - 统计：序列数、总长度、最小/平均/最大长度、N50、N50_num、Q1/Q2/Q3、N10/N30/...、GC%、gap 数、N 数
+- `stats -o stats.json[.gz]` 可输出详细 JSON 报告：包含各类长度统计、逐条 read 长度的有序游程编码（`sorted_rle`），并支持 gzip 压缩
+- `hist -b N` 读取 `stats` 输出的明文或压缩 JSON，按指定 bin 宽度绘制 SVG 长度分布图；支持 `-m` 限制最大长度、多文件多面板和 stdin
 - FASTQ 额外统计：Q20(%)、Q30(%)、AvgQual（与 seqkit 相同的误差率平均算法）
 - 转换与截取按原始字节处理：`memchr` 定位行边界、整行批量拷贝、按记录边界分块并行，不经过通用记录对象
 - `head` 找到第 N 条记录的结束位置后直接拷贝原始字节，可提前停止读取
@@ -82,6 +84,15 @@ fast stats -a reads.fq.gz
 # 对齐的制表符输出
 fast stats -a -T reads.fq.gz
 
+# 输出详细 JSON 报告；.gz 后缀自动 gzip 压缩，内容包含逐条 read 长度
+fast stats -a -o stats.json.gz reads.fq.gz
+
+# 从 stats JSON 绘制长度分布 SVG（每 10 bp 一个 bin）
+fast hist -b 10 -o length_hist.svg stats.json.gz
+
+# 只统计长度不超过 300 bp 的 reads
+fast hist -b 10 -m 300 -o length_hist.svg stats.json.gz
+
 # 额外输出 N10/N75/N90 列
 fast stats -a -N 10,75,90 -T reads.fq.gz
 
@@ -137,13 +148,14 @@ fast split -n 200,000 -O parts -P chunk reads.fq.gz
 Usage: fast [OPTIONS] <COMMAND>
 
 Commands:
-  stats  Print summary statistics
-  fa2fq  Convert FASTA to FASTQ
-  fq2fa  Convert FASTQ to FASTA
-  merge  Merge (concatenate) FASTA/FASTQ files in input order
-  head   Print the first N records in total
-  sample Randomly sample a proportion of records
-  split  Split inputs by record count or number of output parts
+  stats   Print summary statistics
+  hist    Plot read length distribution from `stats` JSON as SVG
+  fa2fq   Convert FASTA to FASTQ
+  fq2fa   Convert FASTQ to FASTA
+  merge   Merge (concatenate) FASTA/FASTQ files in input order
+  head    Print the first N records in total
+  sample  Randomly sample a proportion of records
+  split   Split inputs by record count or number of output parts
 
 Options:
   -t, --threads <N>          Number of threads (default: all logical CPUs)
@@ -169,7 +181,34 @@ Options:
   -N, --N <LIST>             Additional Nx statistics, e.g. -N 10,75,90
       --phred-offset <OFFSET>  FASTQ quality offset (33 or 64) [default: 33]
   -G, --gap-letters <CHARS>  Gap letters used by -a [default: "- ."]
+  -o, --json <FILE>          Write detailed JSON statistics to FILE (".gz"/".gzip" compresses; "-" for stdout)
+      --gzip                 Gzip-compress JSON statistics output (automatic for .gz/.gzip suffixes)
 ```
+
+`-o/--json` 写 JSON 文件时，默认统计表仍会输出到 stdout；`-o -` 则把 JSON 直接写到
+stdout 并跳过统计表。输出路径以 `.gz` 或 `.gzip` 结尾时自动 gzip 压缩，也可以用
+`--gzip` 强制压缩（包括输出到 stdout）。
+
+### `fast hist` 选项
+
+```text
+Usage: fast hist [OPTIONS] [FILE]...
+
+Arguments:
+  [FILE]...  Detailed JSON files from `fast stats -o` (plain or gzip; "-" for stdin)
+
+Options:
+  -b, --bin-length <LEN>  Length bin width in bases [default: 10] [alias: --bin]
+  -m, --max-length <LEN>  Maximum read length to include (default: unlimited) [aliases: --max-len, --max]
+  -o, --out-file <FILE>   Output SVG file (default: stdout; "-" for stdout)
+```
+
+`hist` 会自动识别 gzip magic，因此既可以直接读取 `stats.json.gz`，也可以读取明文
+`stats.json` 或从 stdin 输入。每个 bin 覆盖 `[floor(length / b) * b, ... + b)`；
+例如 `-b 10` 时长度 100–109 都落入以 100 开头的 bin。默认把 SVG 写到 stdout，
+用 `-o` 可写入文件。一个 JSON 中包含多个输入文件（或多个 JSON 文件）时，会在同一张
+SVG 中为每个文件绘制独立面板。指定 `-m/--max-length` 时只统计长度 `<= LEN` 的 reads，
+并在每个面板的副标题中标出该上限以及纳入/总 reads 数；默认不限制最大长度。
 
 ### `fast fa2fq` 选项
 
@@ -298,6 +337,55 @@ stdin（`-`）无法回退读取，此场景自动退化为单遍 hash 阈值抽
 - `sum_gap`：gap 字符数（默认 `-`、空格、`.`）
 - `sum_n`：核苷酸序列统计 `N/n`，蛋白序列统计 `X/x`（与 seqkit 一致）
 - `Q20/Q30/AvgQual`：FASTA 恒为 0
+
+## JSON 统计报告
+
+`fast stats -o stats.json.gz`（或 `--json`）会为每个输入文件写一条记录，主要字段：
+
+```json
+{
+  "schema_version": 1,
+  "generator": "fast",
+  "version": "0.1.0",
+  "files": [
+    {
+      "file": "reads.fq.gz",
+      "format": "FASTQ",
+      "type": "DNA",
+      "num_seqs": 5,
+      "sum_len": 46,
+      "min_len": 2,
+      "avg_len": 9.2,
+      "max_len": 20,
+      "q1": 4.0,
+      "q2": 10.0,
+      "q3": 10.0,
+      "n50": 10,
+      "l50": 2,
+      "nx": {"N10": 20, "N50": 10},
+      "sum_gap": 0,
+      "q20": 0.0,
+      "q30": 0.0,
+      "avg_qual": 0.0,
+      "gc": 50.0,
+      "sum_n": 0,
+      "read_lengths": {
+        "encoding": "sorted_rle",
+        "values": [[2, 1], [4, 1], [10, 2], [20, 1]]
+      }
+    }
+  ]
+}
+```
+
+- 长度统计字段（`num_seqs`、`sum_len`、`min_len`、`avg_len`、`max_len`、`q1/q2/q3`、
+  `n50`、`l50`）始终输出；`nx` 对应用户通过 `-N` 指定的 Nx 列表。
+- `read_lengths.encoding` 为 `sorted_rle`：`values` 是按长度排序的 `[length, count]`
+  列表，无损记录每一条 read 的长度（展开后即所有 read 的长度多重集），同时避免逐条
+  存储带来的体积膨胀，可直接用于长度分布分析。
+- 使用 `-a` 时额外包含 `sum_gap`、`q20`、`q30`、`avg_qual`、`gc`、`sum_n`；未使用
+  `-a` 时不输出这些字段。
+- 文件以 `.gz`/`.gzip` 结尾或指定 `--gzip` 时使用 gzip 压缩；`hist` 可直接读取。
 
 ## 与 seqkit 的统计口径
 
