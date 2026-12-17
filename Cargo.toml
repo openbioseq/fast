@@ -1,6 +1,6 @@
 [package]
 name = "fast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Fast FASTA/FASTQ toolkit: stats, hist, fa2fq, fq2fa, merge, head, sample and split"
 license = "MIT"
