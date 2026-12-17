@@ -4,7 +4,7 @@
 processing. It provides eight subcommands:
 
 - `stats` — summary statistics compatible with `seqkit stats` conventions
-- `hist` — read-length distribution previews and optional SVG plots
+- `hist` — interactive read-length histogram TUI and optional SVG plots
 - `fa2fq` / `fq2fa` — FASTQ/FASTA conversion
 - `merge` — concatenate FASTA/FASTQ files
 - `head` — print the first N records
@@ -144,14 +144,17 @@ fast stats -a -T sample1.fq.gz sample2.fq.gz sample3.fa
 
 ### `fast hist`
 
-Preview read-length distributions from one or more `stats` JSON reports in the
-terminal, and optionally write the full plot as SVG with `-o`.
+Explore read-length distributions from one or more `stats` JSON reports in an
+interactive Ratatui TUI, or write the full plot as SVG with `-o`.
 
 ```bash
-# Terminal preview only (no SVG output)
+# Open the interactive TUI
 fast hist -b 10 stats.json.gz
 
-# Write the SVG as well as the terminal preview
+# Start the TUI with an initial range
+fast hist -b 20 -r 100-300 stats.json.gz
+
+# Write SVG instead of opening the TUI
 fast hist -b 10 -o length_hist.svg stats.json.gz
 
 # Include reads up to 300 bp
@@ -166,28 +169,48 @@ fast hist -b 10 -r 1000- -o length_hist.svg stats.json.gz
 # Skip files with fewer than 1000 included reads
 fast hist -b 10 -n 1000 -o length_hist.svg stats.json.gz
 
-# Multiple inputs are shown as separate panels in one SVG
+# Multiple inputs are combined into one TUI or SVG document
 fast hist -b 20 -o combined.svg sample1.json.gz sample2.json.gz
 ```
+
+In the interactive TUI:
+
+- The top title shows the selected file metadata (`n`, `min`, `max`, `N50`,
+  `shown`); the X and Y axes scale to the chart size and current data.
+- The one-line control bar contains `Bin`, `Range`, `Min`, and `Skipped`.
+  `Tab` / `Shift+Tab` moves between them.
+- `↑`/`↓` or `←`/`→` switches between files in the report.
+- Type digits (and `-` for the length range) to edit the focused field; changes
+  are rendered immediately.
+- `Skipped[show]` / `Skipped[hide]` toggles whether files below `Min` remain in
+  the left file list; press `Space` or `Enter` while focused.
+- `Backspace` deletes, `c` clears the focused field, and `q`/`Esc` quits.
+
+The length range uses the same syntax as `--range`: `N` means `<= N`,
+`START-END` is inclusive, `N-` means `>= N`, and an empty value includes all
+lengths. `Min reads` mirrors `--min-reads`: files with fewer included reads than
+the threshold show a skipped message instead of a histogram.
 
 Options:
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `-b, --bin-length <LEN>` | Histogram bin width in bases | `10` |
-| `-r, --range <RANGE>` | `N`: `<= N`; `START-END`: inclusive range; `N-`: `>= N` | All lengths |
+| `-b, --bin-length <LEN>` | Initial histogram bin width in bases | `10` |
+| `-r, --range <RANGE>` | Initial range: `N`: `<= N`; `START-END`: inclusive; `N-`: `>= N` | All lengths |
 | `-n, --min-reads <N>` | Skip files with fewer included reads | `0` (no minimum) |
-| `-o, --out-file <FILE>` | Write SVG to `FILE` (`-` for stdout; SVG is only written when set) | Terminal preview only |
+| `-o, --out-file <FILE>` | Write SVG instead of opening the TUI (`-` for stdout) | Interactive TUI |
 
 Plain and gzip-compressed JSON are both accepted, including from stdin.
-Without `-o`, only a compact approximate chart is printed to stdout and no SVG
-is produced. With `-o FILE`, the SVG is written to `FILE` and the terminal
-preview is still printed. With `-o -`, only the SVG is written to stdout.
+When stdin or stdout is not a terminal, or when the report is read from stdin,
+`hist` falls back to a compact static terminal chart instead of opening the
+TUI. With `-o FILE`, the SVG is written to `FILE` and the static preview is
+printed to stdout. With `-o -`, only the SVG is written to stdout.
 
 Each bin covers `[floor(length / b) * b, ... + b)`. `--min-reads` counts the
-reads remaining after `--range` filtering; files below the threshold are
-omitted. If every file is skipped, a no-data message is printed and a valid
-no-data SVG is written when `-o` is used.
+reads remaining after `--range` filtering; SVG output omits files below the
+threshold, and the TUI shows them as skipped. If every file is skipped, a
+no-data message is printed and a valid no-data SVG is written when `-o` is
+used.
 
 ### `fast fa2fq`
 

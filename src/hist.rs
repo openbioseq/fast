@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 
@@ -31,10 +32,16 @@ const PALETTE: [&str; 6] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Bin {
-    start: u64,
-    end: u64,
-    count: u64,
+pub(crate) struct Bin {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Histogram {
+    pub(crate) bins: Vec<Bin>,
+    pub(crate) included_count: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +80,47 @@ impl LengthRange {
             (start, Some(end)) => format!("{}-{}", format_u64(start), format_u64(end)),
         }
     }
+
+    pub fn input_text(self) -> String {
+        match (self.start, self.end) {
+            (0, Some(end)) => end.to_string(),
+            (start, None) => format!("{start}-"),
+            (start, Some(end)) => format!("{start}-{end}"),
+        }
+    }
+}
+
+impl FromStr for LengthRange {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("length range cannot be empty".to_string());
+        }
+
+        if let Some((start, end)) = trimmed.split_once('-') {
+            let start = start.trim();
+            let end = end.trim();
+            if start.is_empty() {
+                return Err(format!("invalid length range: {s:?}"));
+            }
+            let start = parse_range_bound(start, s)?;
+            if end.is_empty() {
+                return Ok(Self::lower(start));
+            }
+            let end = parse_range_bound(end, s)?;
+            return Self::new(start, end)
+                .ok_or_else(|| format!("range start must not exceed end: {s:?}"));
+        }
+
+        parse_range_bound(trimmed, s).map(Self::upper)
+    }
+}
+
+fn parse_range_bound(text: &str, full: &str) -> std::result::Result<u64, String> {
+    text.parse::<u64>()
+        .map_err(|_| format!("invalid length range: {full:?}"))
 }
 
 struct Panel<'a> {
@@ -536,10 +584,11 @@ fn bin_read_lengths(
     bin_length: u64,
     length_range: Option<LengthRange>,
 ) -> Result<(Vec<Bin>, u64)> {
-    let encoding = lengths.encoding.trim();
-    if !matches!(encoding, "" | "sorted_rle" | "rle" | "counts") {
-        bail!("unsupported read_lengths encoding {encoding:?}");
+    if bin_length == 0 {
+        bail!("bin length must be at least 1");
     }
+
+    validate_read_lengths_encoding(lengths)?;
 
     let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
     let mut included_count = 0u64;
@@ -565,7 +614,82 @@ fn bin_read_lengths(
     Ok((bins, included_count))
 }
 
-fn nice_step_u64(value: u64, target_ticks: u64) -> u64 {
+fn validate_read_lengths_encoding(lengths: &ReadLengths) -> Result<()> {
+    let encoding = lengths.encoding.trim();
+    if !matches!(encoding, "" | "sorted_rle" | "rle" | "counts") {
+        bail!("unsupported read_lengths encoding {encoding:?}");
+    }
+    Ok(())
+}
+
+pub(crate) fn included_read_count(
+    file: &FileReport,
+    length_range: Option<LengthRange>,
+) -> Result<u64> {
+    validate_read_lengths_encoding(&file.read_lengths)?;
+    Ok(file
+        .read_lengths
+        .values
+        .iter()
+        .filter(|&&[len, _]| length_range.is_none_or(|range| range.contains(len)))
+        .fold(0u64, |total, &[_, count]| total.saturating_add(count)))
+}
+
+pub(crate) fn calculate_histogram(
+    file: &FileReport,
+    bin_length: u64,
+    length_range: Option<LengthRange>,
+) -> Result<Histogram> {
+    let (bins, included_count) = bin_read_lengths(&file.read_lengths, bin_length, length_range)
+        .with_context(|| format!("invalid read_lengths for {}", file.file))?;
+    Ok(Histogram {
+        bins,
+        included_count,
+    })
+}
+
+/// Aggregate histogram bins into at most `max_columns` display columns while
+/// preserving the horizontal range.
+pub(crate) fn histogram_columns(
+    bins: &[Bin],
+    bin_length: u64,
+    max_columns: usize,
+) -> (Vec<u64>, u64, u64) {
+    let max_columns = max_columns.max(1);
+    let bin_length = bin_length.max(1);
+    if bins.is_empty() {
+        return (vec![0; max_columns], 0, bin_length);
+    }
+
+    let x_min = bins.first().map(|bin| bin.start).unwrap_or(0);
+    let x_max = bins.iter().map(|bin| bin.end).max().unwrap_or(x_min);
+    let span = x_max.saturating_sub(x_min).max(1);
+    let slot_count = span.div_ceil(bin_length).max(1);
+
+    if slot_count <= max_columns as u64 {
+        let mut columns = vec![0u64; slot_count as usize];
+        for bin in bins {
+            let index = (bin.start.saturating_sub(x_min) / bin_length) as usize;
+            if let Some(column) = columns.get_mut(index) {
+                *column = column.saturating_add(bin.count);
+            }
+        }
+        return (columns, x_min, x_max);
+    }
+
+    let mut columns = vec![0u64; max_columns];
+    for bin in bins {
+        let width = bin.end.saturating_sub(bin.start) as u128;
+        let center_twice = 2 * bin.start as u128 + width;
+        let relative = center_twice.saturating_sub(2 * x_min as u128);
+        let index = ((relative * max_columns as u128) / (2 * span as u128))
+            .min(max_columns as u128 - 1) as usize;
+        columns[index] = columns[index].saturating_add(bin.count);
+    }
+    (columns, x_min, x_max)
+}
+
+pub(crate) fn nice_step_u64(value: u64, target_ticks: u64) -> u64 {
     if value == 0 {
         return 1;
     }
@@ -608,7 +732,7 @@ fn estimate_text_width(text: &str, font_size: f64) -> f64 {
         .sum()
 }
 
-fn format_u64(value: u64) -> String {
+pub(crate) fn format_u64(value: u64) -> String {
     let s = value.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {
@@ -732,6 +856,38 @@ mod tests {
                 8,
             )
         );
+    }
+
+    #[test]
+    fn aggregates_histogram_columns_for_display() {
+        let lengths = ReadLengths {
+            encoding: "sorted_rle".to_string(),
+            values: vec![[0, 1], [9, 2], [10, 3], [19, 1], [25, 4]],
+        };
+        let (bins, _) = bin_read_lengths(&lengths, 10, None).unwrap();
+
+        assert_eq!(histogram_columns(&bins, 10, 5), (vec![3, 4, 4], 0, 30));
+        assert_eq!(histogram_columns(&bins, 10, 2), (vec![3, 8], 0, 30));
+        assert_eq!(histogram_columns(&[], 10, 4), (vec![0; 4], 0, 10));
+
+        let sparse = vec![
+            Bin {
+                start: 0,
+                end: 10,
+                count: 2,
+            },
+            Bin {
+                start: 100,
+                end: 110,
+                count: 5,
+            },
+        ];
+        let (columns, x_min, x_max) = histogram_columns(&sparse, 10, 20);
+        assert_eq!((x_min, x_max), (0, 110));
+        assert_eq!(columns.len(), 11);
+        assert_eq!(columns[0], 2);
+        assert_eq!(columns[10], 5);
+        assert!(columns[1..10].iter().all(|&count| count == 0));
     }
 
     #[test]

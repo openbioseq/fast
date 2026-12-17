@@ -1,6 +1,7 @@
 mod convert;
 mod head;
 mod hist;
+mod hist_tui;
 mod merge;
 mod parser;
 mod report;
@@ -11,7 +12,7 @@ mod util;
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -29,8 +30,7 @@ type Output = Box<dyn Write + Send>;
 /// Fast FASTA/FASTQ toolkit.
 ///
 /// `fast stats` prints summary statistics (compatible with `seqkit stats`);
-/// `fast hist` plots read length distributions from the detailed JSON report,
-/// in the terminal and optionally as SVG;
+/// `fast hist` opens an interactive read-length histogram TUI and can export SVG;
 /// `fast head`, `fast split`, `fast sample`, `fast fa2fq`, `fast fq2fa` and
 /// `fast merge` provide fast record-level operations.
 #[derive(Parser, Debug)]
@@ -121,7 +121,7 @@ struct StatsArgs {
 
 #[derive(Args, Debug)]
 struct HistArgs {
-    /// Length bin width in bases
+    /// Initial length bin width in bases (editable in the TUI)
     #[arg(
         short = 'b',
         long = "bin-length",
@@ -132,7 +132,7 @@ struct HistArgs {
     )]
     bin_length: u64,
 
-    /// Read length range: N (<= N), START-END (inclusive), or N- (>= N)
+    /// Initial read length range: N (<= N), START-END (inclusive), or N- (>= N)
     #[arg(
         short = 'r',
         long = "range",
@@ -152,7 +152,7 @@ struct HistArgs {
     )]
     min_reads: u64,
 
-    /// Write SVG to FILE (SVG is only written when set; "-" for stdout)
+    /// Write SVG to FILE instead of opening the TUI ("-" for stdout)
     #[arg(short = 'o', long = "out-file", value_name = "FILE")]
     out_file: Option<String>,
 
@@ -166,7 +166,7 @@ enum Command {
     /// Print summary statistics
     Stats(StatsArgs),
 
-    /// Plot read length distribution from `stats` JSON in the terminal
+    /// Plot read length distribution from `stats` JSON (interactive TUI in a terminal)
     Hist(HistArgs),
 
     /// Convert FASTA to FASTQ
@@ -459,6 +459,17 @@ fn run_hist(args: HistArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    if should_launch_hist_tui(&args) {
+        return match hist_tui::HistTui::run(entries, args.bin_length, args.range, args.min_reads) {
+            Ok(()) if failed => ExitCode::FAILURE,
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fast hist: terminal UI failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Some(path) = args.out_file.as_deref() {
         let svg = match hist::render_svg(&entries, args.bin_length, args.range, args.min_reads) {
             Ok(svg) => svg,
@@ -494,6 +505,14 @@ fn run_hist(args: HistArgs) -> ExitCode {
         out.write_all(preview.as_bytes())?;
         Ok(failed)
     })
+}
+
+fn should_launch_hist_tui(args: &HistArgs) -> bool {
+    args.out_file.is_none()
+        && !args.files.is_empty()
+        && args.files.iter().all(|path| path != "-")
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
 }
 
 fn run_fa2fq(args: Fa2fqArgs, stream: &StreamConfig) -> ExitCode {
@@ -804,32 +823,7 @@ fn parse_bin_length(s: &str) -> Result<u64, String> {
 }
 
 fn parse_length_range(s: &str) -> Result<hist::LengthRange, String> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Err("length range cannot be empty".to_string());
-    }
-
-    if let Some((start, end)) = trimmed.split_once('-') {
-        let start = start.trim();
-        let end = end.trim();
-        if start.is_empty() {
-            return Err(format!("invalid length range: {s:?}"));
-        }
-        let start = parse_range_bound(start, s)?;
-        if end.is_empty() {
-            return Ok(hist::LengthRange::lower(start));
-        }
-        let end = parse_range_bound(end, s)?;
-        return hist::LengthRange::new(start, end)
-            .ok_or_else(|| format!("range start must not exceed end: {s:?}"));
-    }
-
-    parse_range_bound(trimmed, s).map(hist::LengthRange::upper)
-}
-
-fn parse_range_bound(text: &str, full: &str) -> Result<u64, String> {
-    text.parse::<u64>()
-        .map_err(|_| format!("invalid length range: {full:?}"))
+    s.parse()
 }
 
 fn parse_min_reads(s: &str) -> Result<u64, String> {
@@ -1110,12 +1104,14 @@ mod tests {
         let single = parse_length_range("300").unwrap();
         assert_eq!(single, LengthRange::upper(300));
         assert_eq!(single.label(), "<= 300");
+        assert_eq!(single.input_text(), "300");
         assert!(single.contains(0));
         assert!(single.contains(300));
         assert!(!single.contains(301));
 
         let bounded = parse_length_range("100-300").unwrap();
         assert_eq!(bounded.label(), "100-300");
+        assert_eq!(bounded.input_text(), "100-300");
         assert!(!bounded.contains(99));
         assert!(bounded.contains(100));
         assert!(bounded.contains(300));
@@ -1124,6 +1120,7 @@ mod tests {
         let lower = parse_length_range("3000-").unwrap();
         assert_eq!(lower, LengthRange::lower(3000));
         assert_eq!(lower.label(), ">= 3,000");
+        assert_eq!(lower.input_text(), "3000-");
         assert!(!lower.contains(2999));
         assert!(lower.contains(3000));
         assert!(lower.contains(u64::MAX));

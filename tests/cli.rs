@@ -1095,6 +1095,19 @@ fn hist_prints_terminal_preview_and_writes_svg_with_output() {
 }
 
 #[test]
+fn hist_help_describes_interactive_tui() {
+    let out = Command::new(bin())
+        .args(["hist", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("interactive TUI"));
+    assert!(help.contains("editable in the TUI"));
+    assert!(help.contains("instead of opening the TUI"));
+}
+
+#[test]
 fn hist_plots_one_panel_per_input_file_and_rejects_bad_arguments() {
     let dir = tempdir("hist-multi");
     fs::write(dir.join("a.fa"), ">a\nACGT\n").unwrap();
