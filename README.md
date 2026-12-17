@@ -4,7 +4,7 @@
 processing. It provides eight subcommands:
 
 - `stats` — summary statistics compatible with `seqkit stats` conventions
-- `hist` — read-length distribution plots as SVG
+- `hist` — read-length distribution previews and optional SVG plots
 - `fa2fq` / `fq2fa` — FASTQ/FASTA conversion
 - `merge` — concatenate FASTA/FASTQ files
 - `head` — print the first N records
@@ -144,13 +144,27 @@ fast stats -a -T sample1.fq.gz sample2.fq.gz sample3.fa
 
 ### `fast hist`
 
-Plot read-length distributions from one or more `stats` JSON reports as SVG.
+Preview read-length distributions from one or more `stats` JSON reports in the
+terminal, and optionally write the full plot as SVG with `-o`.
 
 ```bash
+# Terminal preview only (no SVG output)
+fast hist -b 10 stats.json.gz
+
+# Write the SVG as well as the terminal preview
 fast hist -b 10 -o length_hist.svg stats.json.gz
 
-# Ignore reads longer than 300 bp
-fast hist -b 10 -m 300 -o length_hist.svg stats.json.gz
+# Include reads up to 300 bp
+fast hist -b 10 -r 300 -o length_hist.svg stats.json.gz
+
+# Include only reads between 100 and 300 bp (inclusive)
+fast hist -b 10 -r 100-300 -o length_hist.svg stats.json.gz
+
+# Include only reads at least 1000 bp
+fast hist -b 10 -r 1000- -o length_hist.svg stats.json.gz
+
+# Skip files with fewer than 1000 included reads
+fast hist -b 10 -n 1000 -o length_hist.svg stats.json.gz
 
 # Multiple inputs are shown as separate panels in one SVG
 fast hist -b 20 -o combined.svg sample1.json.gz sample2.json.gz
@@ -161,11 +175,19 @@ Options:
 | Option | Description | Default |
 | --- | --- | --- |
 | `-b, --bin-length <LEN>` | Histogram bin width in bases | `10` |
-| `-m, --max-length <LEN>` | Maximum read length to include | Unlimited |
-| `-o, --out-file <FILE>` | Output SVG file | stdout |
+| `-r, --range <RANGE>` | `N`: `<= N`; `START-END`: inclusive range; `N-`: `>= N` | All lengths |
+| `-n, --min-reads <N>` | Skip files with fewer included reads | `0` (no minimum) |
+| `-o, --out-file <FILE>` | Write SVG to `FILE` (`-` for stdout; SVG is only written when set) | Terminal preview only |
 
-Plain and gzip-compressed JSON are both accepted, including from stdin. Each
-bin covers `[floor(length / b) * b, ... + b)`.
+Plain and gzip-compressed JSON are both accepted, including from stdin.
+Without `-o`, only a compact approximate chart is printed to stdout and no SVG
+is produced. With `-o FILE`, the SVG is written to `FILE` and the terminal
+preview is still printed. With `-o -`, only the SVG is written to stdout.
+
+Each bin covers `[floor(length / b) * b, ... + b)`. `--min-reads` counts the
+reads remaining after `--range` filtering; files below the threshold are
+omitted. If every file is skipped, a no-data message is printed and a valid
+no-data SVG is written when `-o` is used.
 
 ### `fast fa2fq`
 

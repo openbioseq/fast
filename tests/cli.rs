@@ -919,7 +919,7 @@ fn stats_can_write_json_to_stdout_without_the_table() {
 }
 
 #[test]
-fn hist_plots_compressed_stats_json_as_svg() {
+fn hist_prints_terminal_preview_and_writes_svg_with_output() {
     let dir = tempdir("hist-svg");
     fs::write(dir.join("a.fa"), histogram_fasta()).unwrap();
 
@@ -936,7 +936,22 @@ fn hist_plots_compressed_stats_json_as_svg() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let svg = String::from_utf8(out.stdout).unwrap();
+    let preview = String::from_utf8(out.stdout).unwrap();
+    assert!(out.stderr.is_empty());
+    assert!(preview.starts_with("Length distribution: "));
+    assert!(preview.contains("n = 5, min = 2, max = 20, bin = 10 bp"));
+    assert!(preview.contains('#'));
+    assert!(!preview.contains("<?xml"));
+    assert!(!preview.contains("<svg"));
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "-o", "hist.svg", "stats.json.gz"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), preview);
+    let svg = fs::read_to_string(dir.join("hist.svg")).unwrap();
     assert!(svg.starts_with("<?xml"));
     assert!(svg.contains("<svg "));
     assert!(svg.contains("bin = 10 bp"));
@@ -951,30 +966,89 @@ fn hist_plots_compressed_stats_json_as_svg() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert!(out.stdout.is_empty());
+    assert!(!out.stdout.is_empty());
+    assert!(!String::from_utf8(out.stdout).unwrap().contains("<svg"));
     let wide = fs::read_to_string(dir.join("hist.svg")).unwrap();
     assert_eq!(wide.matches("fill-opacity=\"0.88\"").count(), 1);
 
     let capped = Command::new(bin())
         .current_dir(&dir)
-        .args(["hist", "-b", "10", "-m", "10", "stats.json.gz"])
+        .args([
+            "hist",
+            "-b",
+            "10",
+            "-r",
+            "10",
+            "-o",
+            "capped.svg",
+            "stats.json.gz",
+        ])
         .output()
         .unwrap();
     assert!(capped.status.success());
-    let capped_svg = String::from_utf8(capped.stdout).unwrap();
+    let capped_svg = fs::read_to_string(dir.join("capped.svg")).unwrap();
     assert_eq!(capped_svg.matches("fill-opacity=\"0.88\"").count(), 2);
-    assert!(capped_svg.contains("max length = 10 bp"));
+    assert!(capped_svg.contains("range = &lt;= 10 bp"));
     assert!(capped_svg.contains("shown = 4/5 reads"));
 
     let all_capped = Command::new(bin())
         .current_dir(&dir)
-        .args(["hist", "-b", "10", "--max-length", "1", "stats.json.gz"])
+        .args([
+            "hist",
+            "-b",
+            "10",
+            "--range",
+            "1",
+            "-o",
+            "empty.svg",
+            "stats.json.gz",
+        ])
         .output()
         .unwrap();
     assert!(all_capped.status.success());
-    let empty_svg = String::from_utf8(all_capped.stdout).unwrap();
+    let empty_svg = fs::read_to_string(dir.join("empty.svg")).unwrap();
     assert!(empty_svg.contains("No reads"));
     assert!(empty_svg.contains("shown = 0/5 reads"));
+
+    let bounded = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "hist",
+            "-b",
+            "10",
+            "--range",
+            "4-10",
+            "-o",
+            "bounded.svg",
+            "stats.json.gz",
+        ])
+        .output()
+        .unwrap();
+    assert!(bounded.status.success());
+    let bounded_svg = fs::read_to_string(dir.join("bounded.svg")).unwrap();
+    assert_eq!(bounded_svg.matches("fill-opacity=\"0.88\"").count(), 2);
+    assert!(bounded_svg.contains("range = 4-10 bp"));
+    assert!(bounded_svg.contains("shown = 3/5 reads"));
+
+    let lower_open = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "hist",
+            "-b",
+            "10",
+            "-r",
+            "10-",
+            "-o",
+            "lower.svg",
+            "stats.json.gz",
+        ])
+        .output()
+        .unwrap();
+    assert!(lower_open.status.success());
+    let lower_open_svg = fs::read_to_string(dir.join("lower.svg")).unwrap();
+    assert!(lower_open_svg.contains("range = &gt;= 10 bp"));
+    assert!(lower_open_svg.contains("shown = 3/5 reads"));
+    assert_eq!(lower_open_svg.matches("fill-opacity=\"0.88\"").count(), 2);
 
     let out = Command::new(bin())
         .current_dir(&dir)
@@ -989,7 +1063,16 @@ fn hist_plots_compressed_stats_json_as_svg() {
         .output()
         .unwrap();
     assert!(plain.status.success());
-    assert_eq!(String::from_utf8(plain.stdout).unwrap(), svg);
+    assert_eq!(String::from_utf8(plain.stdout).unwrap(), preview);
+
+    let svg_stdout = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "-o", "-", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(svg_stdout.status.success());
+    assert!(svg_stdout.stderr.is_empty());
+    assert_eq!(String::from_utf8(svg_stdout.stdout).unwrap(), svg);
 
     let mut child = Command::new(bin())
         .current_dir(&dir)
@@ -1006,7 +1089,7 @@ fn hist_plots_compressed_stats_json_as_svg() {
         .unwrap();
     let from_stdin = child.wait_with_output().unwrap();
     assert!(from_stdin.status.success());
-    assert_eq!(String::from_utf8(from_stdin.stdout).unwrap(), svg);
+    assert_eq!(String::from_utf8(from_stdin.stdout).unwrap(), preview);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1030,7 +1113,19 @@ fn hist_plots_one_panel_per_input_file_and_rejects_bad_arguments() {
         .output()
         .unwrap();
     assert!(out.status.success());
-    let svg = String::from_utf8(out.stdout).unwrap();
+    let preview = String::from_utf8(out.stdout).unwrap();
+    assert!(preview.contains("Length distribution: a.fa"));
+    assert!(preview.contains("Length distribution: b.fa"));
+    assert!(!preview.contains("<svg "));
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "4", "-o", "combined.svg", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), preview);
+    let svg = fs::read_to_string(dir.join("combined.svg")).unwrap();
     assert!(svg.contains("Length distribution: a.fa"));
     assert!(svg.contains("Length distribution: b.fa"));
     assert_eq!(svg.matches("<svg ").count(), 1);
@@ -1038,13 +1133,122 @@ fn hist_plots_one_panel_per_input_file_and_rejects_bad_arguments() {
     for args in [
         vec!["hist", "-b", "0", "stats.json"],
         vec!["hist", "-b", "abc", "stats.json"],
-        vec!["hist", "-b", "4", "--max-length", "0", "stats.json"],
-        vec!["hist", "-b", "4", "--max-length", "abc", "stats.json"],
+        vec!["hist", "-b", "4", "--range", "100-50", "stats.json"],
+        vec!["hist", "-b", "4", "--range", "abc", "stats.json"],
+        vec!["hist", "-b", "4", "--range", "10-abc", "stats.json"],
+        vec!["hist", "-b", "4", "--range", "-", "stats.json"],
+        vec!["hist", "-b", "4", "--range", "-3000", "stats.json"],
         vec!["hist", "-b", "10", "missing.json"],
     ] {
         let out = Command::new(bin())
             .current_dir(&dir)
             .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hist_skips_files_below_minimum_reads() {
+    let dir = tempdir("hist-min-reads");
+    fs::write(dir.join("small.fa"), ">s1\nACGT\n>s2\nACGTAC\n").unwrap();
+    fs::write(
+        dir.join("large.fa"),
+        ">l1\nACGT\n>l2\nACGTAC\n>l3\nACGTACGTAC\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["stats", "-o", "stats.json", "small.fa", "large.fa"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let both = String::from_utf8(out.stdout).unwrap();
+    assert!(both.contains("Length distribution: small.fa"));
+    assert!(both.contains("Length distribution: large.fa"));
+    assert!(!both.contains("<?xml"));
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "-n", "3", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let filtered = String::from_utf8(out.stdout).unwrap();
+    assert!(!filtered.contains("Length distribution: small.fa"));
+    assert!(filtered.contains("Length distribution: large.fa"));
+    assert_eq!(filtered.matches("Length distribution:").count(), 1);
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args(["hist", "-b", "10", "-n", "3", "-r", "6", "stats.json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let skipped = String::from_utf8(out.stdout).unwrap();
+    assert!(!skipped.contains("<?xml"));
+    assert!(skipped.contains("No files have at least 3 reads to plot"));
+    assert!(!skipped.contains("small.fa"));
+    assert!(!skipped.contains("large.fa"));
+    assert!(!skipped.contains('#'));
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "hist",
+            "-b",
+            "10",
+            "-n",
+            "3",
+            "-r",
+            "6",
+            "-o",
+            "skipped.svg",
+            "stats.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), skipped);
+    let skipped_svg = fs::read_to_string(dir.join("skipped.svg")).unwrap();
+    assert!(skipped_svg.starts_with("<?xml"));
+    assert!(skipped_svg.contains("No files have at least 3 reads to plot"));
+    assert!(!skipped_svg.contains("fill-opacity=\"0.88\""));
+
+    let out = Command::new(bin())
+        .current_dir(&dir)
+        .args([
+            "hist",
+            "-b",
+            "10",
+            "--min-reads",
+            "2",
+            "-r",
+            "6",
+            "stats.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let included = String::from_utf8(out.stdout).unwrap();
+    assert!(included.contains("Length distribution: small.fa"));
+    assert!(included.contains("Length distribution: large.fa"));
+
+    for value in ["-1", "abc"] {
+        let out = Command::new(bin())
+            .current_dir(&dir)
+            .args(["hist", "-b", "10", "--min-reads", value, "stats.json"])
             .output()
             .unwrap();
         assert!(!out.status.success());

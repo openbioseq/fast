@@ -29,7 +29,8 @@ type Output = Box<dyn Write + Send>;
 /// Fast FASTA/FASTQ toolkit.
 ///
 /// `fast stats` prints summary statistics (compatible with `seqkit stats`);
-/// `fast hist` plots read length distributions from the detailed JSON report;
+/// `fast hist` plots read length distributions from the detailed JSON report,
+/// in the terminal and optionally as SVG;
 /// `fast head`, `fast split`, `fast sample`, `fast fa2fq`, `fast fq2fa` and
 /// `fast merge` provide fast record-level operations.
 #[derive(Parser, Debug)]
@@ -131,17 +132,27 @@ struct HistArgs {
     )]
     bin_length: u64,
 
-    /// Maximum read length to include in the histogram (default: unlimited)
+    /// Read length range: N (<= N), START-END (inclusive), or N- (>= N)
     #[arg(
-        short = 'm',
-        long = "max-length",
-        visible_aliases = ["max-len", "max"],
-        value_name = "LEN",
-        value_parser = parse_max_length
+        short = 'r',
+        long = "range",
+        value_name = "RANGE",
+        value_parser = parse_length_range
     )]
-    max_length: Option<u64>,
+    range: Option<hist::LengthRange>,
 
-    /// Output SVG file (default: stdout; "-" for stdout)
+    /// Skip files with fewer reads than this after length filtering
+    #[arg(
+        short = 'n',
+        long = "min-reads",
+        visible_aliases = ["min-count", "min-read-count"],
+        value_name = "N",
+        default_value_t = 0,
+        value_parser = parse_min_reads
+    )]
+    min_reads: u64,
+
+    /// Write SVG to FILE (SVG is only written when set; "-" for stdout)
     #[arg(short = 'o', long = "out-file", value_name = "FILE")]
     out_file: Option<String>,
 
@@ -155,7 +166,7 @@ enum Command {
     /// Print summary statistics
     Stats(StatsArgs),
 
-    /// Plot read length distribution from `stats` JSON as SVG
+    /// Plot read length distribution from `stats` JSON in the terminal
     Hist(HistArgs),
 
     /// Convert FASTA to FASTQ
@@ -448,16 +459,39 @@ fn run_hist(args: HistArgs) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let svg = match hist::render_svg(&entries, args.bin_length, args.max_length) {
-        Ok(svg) => svg,
+    if let Some(path) = args.out_file.as_deref() {
+        let svg = match hist::render_svg(&entries, args.bin_length, args.range, args.min_reads) {
+            Ok(svg) => svg,
+            Err(e) => {
+                eprintln!("fast hist: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        if path == "-" {
+            return run_with_output("hist", Some(path), |out| {
+                out.write_all(svg.as_bytes())?;
+                Ok(failed)
+            });
+        }
+
+        if let Err(e) = std::fs::write(path, svg.as_bytes()) {
+            eprintln!("fast hist: failed to write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let preview = match hist::render_terminal(&entries, args.bin_length, args.range, args.min_reads)
+    {
+        Ok(preview) => preview,
         Err(e) => {
             eprintln!("fast hist: {e:#}");
             return ExitCode::FAILURE;
         }
     };
 
-    run_with_output("hist", args.out_file.as_deref(), |out| {
-        out.write_all(svg.as_bytes())?;
+    run_with_output("hist", None, |out| {
+        out.write_all(preview.as_bytes())?;
         Ok(failed)
     })
 }
@@ -769,15 +803,39 @@ fn parse_bin_length(s: &str) -> Result<u64, String> {
     Ok(value)
 }
 
-fn parse_max_length(s: &str) -> Result<u64, String> {
-    let value: u64 = s
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid max length: {s:?}"))?;
-    if value == 0 {
-        return Err("max length must be at least 1".to_string());
+fn parse_length_range(s: &str) -> Result<hist::LengthRange, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("length range cannot be empty".to_string());
     }
-    Ok(value)
+
+    if let Some((start, end)) = trimmed.split_once('-') {
+        let start = start.trim();
+        let end = end.trim();
+        if start.is_empty() {
+            return Err(format!("invalid length range: {s:?}"));
+        }
+        let start = parse_range_bound(start, s)?;
+        if end.is_empty() {
+            return Ok(hist::LengthRange::lower(start));
+        }
+        let end = parse_range_bound(end, s)?;
+        return hist::LengthRange::new(start, end)
+            .ok_or_else(|| format!("range start must not exceed end: {s:?}"));
+    }
+
+    parse_range_bound(trimmed, s).map(hist::LengthRange::upper)
+}
+
+fn parse_range_bound(text: &str, full: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .map_err(|_| format!("invalid length range: {full:?}"))
+}
+
+fn parse_min_reads(s: &str) -> Result<u64, String> {
+    s.trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid minimum read count: {s:?}"))
 }
 
 fn display_name(path: &str, basename: bool) -> String {
@@ -1025,7 +1083,8 @@ fn headers(cli: &StatsArgs) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_bin_length, parse_max_length, parse_record_count};
+    use super::{parse_bin_length, parse_length_range, parse_min_reads, parse_record_count};
+    use crate::hist::LengthRange;
 
     #[test]
     fn parses_record_counts_with_units_and_separators() {
@@ -1047,11 +1106,42 @@ mod tests {
     }
 
     #[test]
-    fn parses_max_lengths() {
-        assert_eq!(parse_max_length("300").unwrap(), 300);
-        assert!(parse_max_length("0").is_err());
-        assert!(parse_max_length("-5").is_err());
-        assert!(parse_max_length("abc").is_err());
+    fn parses_length_ranges() {
+        let single = parse_length_range("300").unwrap();
+        assert_eq!(single, LengthRange::upper(300));
+        assert_eq!(single.label(), "<= 300");
+        assert!(single.contains(0));
+        assert!(single.contains(300));
+        assert!(!single.contains(301));
+
+        let bounded = parse_length_range("100-300").unwrap();
+        assert_eq!(bounded.label(), "100-300");
+        assert!(!bounded.contains(99));
+        assert!(bounded.contains(100));
+        assert!(bounded.contains(300));
+        assert!(!bounded.contains(301));
+
+        let lower = parse_length_range("3000-").unwrap();
+        assert_eq!(lower, LengthRange::lower(3000));
+        assert_eq!(lower.label(), ">= 3,000");
+        assert!(!lower.contains(2999));
+        assert!(lower.contains(3000));
+        assert!(lower.contains(u64::MAX));
+
+        assert!(parse_length_range("300-100").is_err());
+        assert!(parse_length_range("-3000").is_err());
+        assert!(parse_length_range("-").is_err());
+        assert!(parse_length_range("abc").is_err());
+        assert!(parse_length_range("100-abc").is_err());
+        assert!(parse_length_range("100-200-300").is_err());
+    }
+
+    #[test]
+    fn parses_minimum_read_counts() {
+        assert_eq!(parse_min_reads("0").unwrap(), 0);
+        assert_eq!(parse_min_reads("1000").unwrap(), 1000);
+        assert!(parse_min_reads("-1").is_err());
+        assert!(parse_min_reads("abc").is_err());
     }
 }
 
