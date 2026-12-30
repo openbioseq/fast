@@ -359,3 +359,8 @@ and **12.7 s** for gzip output, with about 280 MB peak memory. This is roughly
   CPU speed no longer matters once the storage limit is reached.
 - BGZF gains the most from parallel decompression. Standard gzip streams also
   use parallel decoding when their structure allows it.
+
+## Development
+
+`fast` was developed with substantial AI assistance using the Codex coding
+agent and the DeepSeek V4.1 Flash model.
